@@ -1,2 +1,5 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+﻿* text=auto
+*.cmd text eol=crlf
+*.cs text eol=crlf
+*.ico binary
+*.png binary

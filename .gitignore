@@ -1,0 +1,7 @@
+﻿# built programs (put them in a GitHub Release instead)
+*.exe
+*.pdb
+# personal settings: they hold your own folders
+*.ini
+# exports
+R3E Export/
