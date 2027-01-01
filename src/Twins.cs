@@ -1,4 +1,4 @@
-﻿// The same shape is often stored in several files of the game. When one of them is damaged, an undamaged one can complete it.
+// The same shape is often stored in several files of the game. When one of them is damaged, an undamaged one can complete it.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -70,7 +70,7 @@ namespace R3E
                 foreach (var j in open)
                 {
                     byte[] b; lock (donorGate) if (!donorData.TryGetValue(j.Value.File + "|" + j.Value.At, out b)) continue; if (b.Length == 0 || j.Key.Harm == null || j.Key.Harm.Listed) continue;
-                    if (Complete(j.Key, b)) { string from = j.Value.File.Substring(0, j.Value.File.IndexOf('.')); int k = from.IndexOf('\\'); j.Key.Note = j.Key.Gaps + (j.Key.Gaps == 1 ? " gap" : " gaps") + " rebuilt from an undamaged copy in " + from.Substring(k + 1).Replace('\\', ' '); j.Key.Harm = null; j.Key.LostTriangles = j.Key.Guessed = 0; }
+                    if (Complete(j.Key, b)) { j.Key.Exact = true; string from = j.Value.File.Substring(0, j.Value.File.IndexOf('.')); int k = from.IndexOf('\\'); j.Key.Note = j.Key.Gaps + (j.Key.Gaps == 1 ? " gap" : " gaps") + " rebuilt from an undamaged copy in " + from.Substring(k + 1).Replace('\\', ' '); j.Key.Harm = null; j.Key.LostTriangles = j.Key.Guessed = 0; }
                 }
             }
         }

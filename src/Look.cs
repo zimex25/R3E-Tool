@@ -1,4 +1,4 @@
-﻿// What a material looks like outside the game: shared by all model formats.
+// What a material looks like outside the game: shared by all model formats.
 using System;
 using System.Collections.Generic;
 using System.Drawing.Imaging;
@@ -47,7 +47,11 @@ namespace R3E
             int w, h; byte[] px = a.Pixels(t, 0, out w, out h); int clear = 0; for (int i = 3; i < px.Length; i += 4) if (px[i] < 250) clear++;
             // a few clear dots in a picture without transparency are no window into the car
             bool stray = clear > 0 && t.Info.Format == "DXT1" && clear < px.Length / 4 * 0.01; if (stray) { Patch(px, w, h); clear = 0; }
-            Save(dir, t.FileName, px, w, h, clear == 0);
+            // on solid paint, tyres and rims the fourth channel is a gloss mask; Blender and others would take it for see-through (FBX)
+            bool solid = clear > 0 && plain.Contains(t), only = solid && !see.Contains(t);
+            Save(dir, t.FileName, px, w, h, clear == 0 || only);
+            if (solid && !only) Save(dir, t.FileName + "_solid", px, w, h, true);
+            if (only && !rough.Contains(t) && Varies(px)) Save(dir, t.FileName + "_mask", Alpha(px), w, h, true);
             if (see.Contains(t) && clear > px.Length / 4 / 2000) Save(dir, t.FileName + "_opacity", Alpha(px), w, h, false);
             if (rough.Contains(t)) Save(dir, t.FileName + "_shine", Alpha(px), w, h, true);
             if (glow.Contains(t)) { Glow(px, w, h); Save(dir, t.FileName + "_glow", px, w, h, false); Save(dir, t.FileName + "_glow_opacity", Alpha(px), w, h, false); }
@@ -56,6 +60,8 @@ namespace R3E
 
         /// <summary>Programs read opacity from the brightness or from the alpha of a picture: here both are the same.</summary>
         static byte[] Alpha(byte[] px) { var r = new byte[px.Length]; for (int i = 0; i < px.Length; i += 4) r[i] = r[i + 1] = r[i + 2] = r[i + 3] = px[i + 3]; return r; }
+
+        static bool Varies(byte[] px) { for (int i = 7; i < px.Length; i += 4) if (px[i] != px[3]) return true; return false; }
 
         static void Patch(byte[] px, int w, int h)
         {
@@ -89,7 +95,7 @@ namespace R3E
         {
             var r = new Look { Name = Short(material) }; var mat = a.FindMaterial(material); if (mat == null) return r; if (mat.Name != null) r.Name = Short(mat.Name); var t = a.FindTexture(mat.ColorMap); if (t != null && !t.Intact) t = null;
             if (mat.Glow) { r.Soft = true; if (t != null) { r.Color = r.Emissive = File(t.FileName + "_glow") ?? File(t.FileName); r.Opacity = File(t.FileName + "_glow_opacity"); } r.Glass = r.Color == null; return r; }
-            if (t != null) { r.Color = File(t.FileName); if (mat.Blend || mat.AlphaTest) r.Opacity = File(t.FileName + "_opacity"); }
+            if (t != null) { bool open = mat.Blend || mat.AlphaTest; r.Color = (open ? null : File(t.FileName + "_solid")) ?? File(t.FileName); if (open) r.Opacity = File(t.FileName + "_opacity"); }
             r.Soft = mat.Blend; r.Cut = mat.AlphaTest && !mat.Blend; r.Glass = mat.Blend && t == null;
             var n = a.FindTexture(mat.NormalMap); if (n != null && n.Intact) r.Normal = File(n.FileName);
             var s = a.FindTexture(mat.RoughMap); if (s != null && s.Intact) { r.Rough = File(s.FileName); r.Shine = File(s.FileName + "_shine"); } return r;

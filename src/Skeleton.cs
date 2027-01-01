@@ -1,4 +1,4 @@
-﻿using System; using System.Collections.Generic; using System.Linq; using System.Text;
+using System; using System.Collections.Generic; using System.Linq; using System.Text;
 
 namespace R3E
 {
@@ -111,6 +111,23 @@ namespace R3E
                 foreach (var n in m.Nodes) if (n.Parent < 0) { var M = (float[])n.M.Clone(); for (int k = 0; k < 4; k++) { M[k] = -M[k]; M[8 + k] = -M[8 + k]; } n.M = M; }
                 m.Posed = true;
             }
+            Unpark();
+        }
+
+        /// <summary>
+        /// Some cockpits hold the steering wheel a second time, moved out of the way behind the seat until the game needs it. Without
+        /// that move it stands exactly where the wheel of the driver is; it is put there.
+        /// </summary>
+        void Unpark()
+        {
+            Func<Model, Part, float[]> mid = (m, p) => { var w = m.World(p.Node); var b = m.Meshes[p.Shape].Sphere; return new[] { w[0] * b[0] + w[1] * b[1] + w[2] * b[2] + w[3], w[4] * b[0] + w[5] * b[1] + w[6] * b[2] + w[7], w[8] * b[0] + w[9] * b[1] + w[10] * b[2] + w[11] }; };
+            Func<Model, Part, bool> wheel = (m, p) => m.Nodes[p.Node].Name.IndexOf("steeringwheel", StringComparison.OrdinalIgnoreCase) >= 0 && m.Meshes[p.Shape] != null && m.Meshes[p.Shape].Sphere != null;
+            var real = Models.Where(m => m.Posed).SelectMany(m => m.Parts.Where(p => wheel(m, p)).Select(p => mid(m, p))).ToList(); if (real.Count == 0) return;
+            foreach (var m in Models) if (!m.Posed) foreach (var p in m.Parts.Where(q => wheel(m, q)).ToList())
+                    {
+                        var n = m.Nodes[p.Node]; if (Math.Abs(n.M[3]) + Math.Abs(n.M[7]) + Math.Abs(n.M[11]) < 0.2f) continue; var old = n.M; n.M = (float[])old.Clone(); n.M[3] = n.M[7] = n.M[11] = 0; var c = mid(m, p);
+                        if (!real.Any(r => Math.Abs(r[0] - c[0]) + Math.Abs(r[1] - c[1]) + Math.Abs(r[2] - c[2]) < 0.1f)) n.M = old;
+                    }
         }
 
         /// <summary>The bone lists of the parts: each stands between the model and its skeleton, in the order of first use.</summary>

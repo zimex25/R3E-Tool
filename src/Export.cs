@@ -1,4 +1,4 @@
-﻿// Writers: DDS / PNG textures, GLB and OBJ models, text report.
+// Writers: DDS / PNG textures, GLB and OBJ models, text report.
 using System;
 using System.Collections.Generic;
 using System.Drawing.Imaging;
@@ -129,7 +129,7 @@ namespace R3E
             foreach (var m in a.Models) foreach (var p in m.Parts) if (m.Meshes[p.Shape] != null) placed.Add(m.Meshes[p.Shape]);
             if (everything && o.AnyModel)
             {
-                res.MeshesSkipped = a.Meshes.Count(m => !m.Intact); res.MeshesRepaired = a.Meshes.Count(m => m.Intact && m.Gaps > 0);
+                res.MeshesSkipped = a.Meshes.Count(m => !m.Intact && !m.Helper); res.MeshesRepaired = a.Meshes.Count(m => m.Intact && m.Gaps > 0);
                 var loose = Loose(a, placed);
                 if (loose != null && WriteModel(a, loose, res.Folder, pics, o)) { res.Models++; o.Log(loose.Parts.Count + " meshes have no placement data and went to " + loose.FileName); }
             }
@@ -139,7 +139,7 @@ namespace R3E
 
         public static Model Loose(Archive a, HashSet<Mesh> placed)
         {
-            var rest = a.Meshes.Where(x => x.Intact && !x.Helper && !placed.Contains(x)).ToList();
+            var rest = a.Meshes.Where(x => x.Intact && !x.Helper && !(x.Note ?? "").Contains("shown as the whole") && !placed.Contains(x)).ToList();
             if (rest.Count == 0) return null;
             var m = new Model { Name = "meshes_without_placement", FileName = "meshes_without_placement", Meshes = rest.ToArray() };
             m.Materials.Add("unknown_material");
@@ -181,7 +181,35 @@ namespace R3E
         }
         static string Short(string s) { int k = s.LastIndexOf('/'); return k < 0 ? s : s.Substring(k + 1); }
 
-        sealed class Geo { public Mesh M; public long Off; public int First; }
+        sealed class Geo { public Mesh M; public long Off; public int First; public Joined J; }
+
+        /// <summary>
+        /// Points of a part joined as far as the GLB format allows: one point for all corners with the same place, direction and texture place.
+        /// Directions that differ a little at one place are made equal, so that programs can also join the points along the seams of the texture.
+        /// </summary>
+        sealed class Joined
+        {
+            public float[] Pos, Nor, Uv; public int[] Index; public int Count;
+            public Joined(Archive a, Mesh m)
+            {
+                var s = new Surface(a, m); int n = s.Corner.Count; Index = new int[n]; byte* v = a.VertexData(m); bool hasN = m.NormalAt >= 0, hasT = m.UvAt >= 0; var pos = new List<float>(); var nor = new List<float>(); var uv = new List<float>();
+                var dir = new Vec[n]; var at = new List<int>[s.First.Count]; for (int i = 0; i < n; i++) { if (at[s.Corner[i]] == null) at[s.Corner[i]] = new List<int>(6); at[s.Corner[i]].Add(i); if (!hasN) continue; float* f = (float*)(v + (long)s.Source[i] * m.Stride + m.NormalAt); var d = new Vec(f[0], f[1], f[2]); float l = d.Length; dir[i] = l > 1e-6f && l < 1e6f ? new Vec(d.X / l, d.Y / l, d.Z / l) : new Vec(0, 1, 0); }
+                for (int q = 0; q < at.Length; q++)
+                {
+                    var l = at[q]; if (l == null) continue; var first = new List<Vec>(); var sum = new List<Vec>(); var group = new int[l.Count];
+                    for (int k = 0; k < l.Count; k++) { int g = -1; if (!hasN) g = first.Count > 0 ? 0 : -1; else for (int e = 0; e < first.Count && g < 0; e++) if (Vec.Dot(first[e], dir[l[k]]) > 0.94f) g = e; if (g < 0) { g = first.Count; first.Add(dir[l[k]]); sum.Add(new Vec(0, 0, 0)); } sum[g] = sum[g] + dir[l[k]]; group[k] = g; }
+                    var made = new List<KeyValuePair<int, int>>(); float* p = (float*)(v + (long)s.First[q] * m.Stride + m.PosAt);
+                    for (int k = 0; k < l.Count; k++)
+                    {
+                        float tu = 0, tv = 0; if (hasT) { m.Uv(v + (long)s.Source[l[k]] * m.Stride, out tu, out tv); tu = Fin(tu); tv = Fin(tv); } int to = -1;
+                        foreach (var z in made) if (z.Key == group[k] && (!hasT || Math.Abs(uv[2 * z.Value] - tu) < 1e-5f && Math.Abs(uv[2 * z.Value + 1] - tv) < 1e-5f)) { to = z.Value; break; }
+                        if (to < 0) { to = Count++; made.Add(new KeyValuePair<int, int>(group[k], to)); pos.Add(p[0]); pos.Add(p[1]); pos.Add(p[2]); if (hasN) { var d = sum[group[k]]; float len = d.Length; if (!(len > 1e-6f)) { d = first[group[k]]; len = 1; } nor.Add(d.X / len); nor.Add(d.Y / len); nor.Add(d.Z / len); } if (hasT) { uv.Add(tu); uv.Add(tv); } }
+                        Index[l[k]] = to;
+                    }
+                }
+                Pos = pos.ToArray(); Nor = nor.ToArray(); Uv = uv.ToArray();
+            }
+        }
 
         // Game space is right-handed, Y up, with counter-clockwise front faces: the same as glTF and OBJ.
         static void WriteGlb(Archive a, Model m, string path, Pictures pics)
@@ -192,14 +220,12 @@ namespace R3E
             {
                 var me = m.Meshes[p.Shape];
                 if (me == null || !me.Intact || geoOf.ContainsKey(me)) continue;
-                var g = new Geo { M = me, Off = bin, First = acc.Count }; geos.Add(g); geoOf[me] = g;
+                var joined = new Joined(a, me); if (joined.Count == 0) continue; int points = joined.Count, corners = joined.Index.Length; var g = new Geo { M = me, Off = bin, First = acc.Count, J = joined }; geos.Add(g); geoOf[me] = g;
                 float* mn = stackalloc float[3], mx = stackalloc float[3];
                 for (int k = 0; k < 3; k++) { mn[k] = float.MaxValue; mx[k] = float.MinValue; }
-                byte* v = a.VertexData(me) + me.PosAt;
-                for (int i = 0; i < me.VertexCount; i++, v += me.Stride)
+                for (int i = 0; i < points; i++)
                 {
-                    float* f = (float*)v;
-                    for (int k = 0; k < 3; k++) { float q = f[k]; if (q < mn[k]) mn[k] = q; if (q > mx[k]) mx[k] = q; }
+                    for (int k = 0; k < 3; k++) { float q = joined.Pos[3 * i + k]; if (q < mn[k]) mn[k] = q; if (q > mx[k]) mx[k] = q; }
                 }
                 Action<long, int, int, string> add = (bytes, target, type, extra) =>
                 {
@@ -207,11 +233,11 @@ namespace R3E
                     acc.Add("{\"bufferView\":" + (views.Count - 1) + ",\"componentType\":" + type + "," + extra + "}");
                     bin += bytes;
                 };
-                string box = "\"count\":" + me.VertexCount + ",\"type\":\"VEC3\",\"min\":[" + F(mn[0]) + "," + F(mn[1]) + "," + F(mn[2]) + "],\"max\":[" + F(mx[0]) + "," + F(mx[1]) + "," + F(mx[2]) + "]";
-                add(12L * me.VertexCount, 34962, 5126, box);
-                add(4L * me.IndexCount, 34963, 5125, "\"count\":" + me.IndexCount + ",\"type\":\"SCALAR\"");
-                if (me.NormalAt >= 0) add(12L * me.VertexCount, 34962, 5126, "\"count\":" + me.VertexCount + ",\"type\":\"VEC3\"");
-                if (me.UvAt >= 0) add(8L * me.VertexCount, 34962, 5126, "\"count\":" + me.VertexCount + ",\"type\":\"VEC2\"");
+                string box = "\"count\":" + points + ",\"type\":\"VEC3\",\"min\":[" + F(mn[0]) + "," + F(mn[1]) + "," + F(mn[2]) + "],\"max\":[" + F(mx[0]) + "," + F(mx[1]) + "," + F(mx[2]) + "]";
+                add(12L * points, 34962, 5126, box);
+                add(4L * corners, 34963, 5125, "\"count\":" + corners + ",\"type\":\"SCALAR\"");
+                if (me.NormalAt >= 0) add(12L * points, 34962, 5126, "\"count\":" + points + ",\"type\":\"VEC3\"");
+                if (me.UvAt >= 0) add(8L * points, 34962, 5126, "\"count\":" + points + ",\"type\":\"VEC2\"");
             }
             if (bin > uint.MaxValue - (64 << 20)) throw new InvalidDataException("Model is too large for one GLB file");
 
@@ -233,7 +259,7 @@ namespace R3E
                     string js = "{\"name\":" + Esc(look.Name) + ",\"pbrMetallicRoughness\":{\"metallicFactor\":0,\"roughnessFactor\":" + (ro >= 0 ? "1,\"metallicRoughnessTexture\":{\"index\":" + ro + "}" : "0.8");
                     js += c >= 0 ? ",\"baseColorTexture\":{\"index\":" + c + "}}" : look.Soft ? ",\"baseColorFactor\":[0.1,0.1,0.12,0.35]}" : ",\"baseColorFactor\":[0.6,0.6,0.6,1]}";
                     if (n >= 0) js += ",\"normalTexture\":{\"index\":" + n + "}"; if (e >= 0) js += ",\"emissiveTexture\":{\"index\":" + e + "},\"emissiveFactor\":[1,1,1]";
-                    if (look.Soft) js += ",\"alphaMode\":\"BLEND\",\"doubleSided\":true"; else if (look.Cut) js += ",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.4,\"doubleSided\":true";
+                    if (look.Soft) js += ",\"alphaMode\":\"BLEND\"" + (e >= 0 ? ",\"doubleSided\":true" : ""); else if (look.Cut) js += ",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.4,\"doubleSided\":true";
                     js += "}"; mi = mats.IndexOf(js); if (mi < 0) { mats.Add(js); mi = mats.Count - 1; } matOf[p.Material] = mi;
                 }
                 string key = me.Index + ":" + mi; int gi;
@@ -274,20 +300,7 @@ namespace R3E
                 bw.Write((uint)bin); bw.Write(0x004E4942);
                 foreach (var g in geos)
                 {
-                    var me = g.M; byte* v = a.VertexData(me);
-                    for (int i = 0; i < me.VertexCount; i++) { float* f = (float*)(v + (long)i * me.Stride + me.PosAt); bw.Write(f[0]); bw.Write(f[1]); bw.Write(f[2]); }
-                    uint* ix = a.IndexData(me);
-                    for (int i = 0; i < me.IndexCount; i++) bw.Write(ix[i]);
-                    if (me.NormalAt >= 0)
-                        for (int i = 0; i < me.VertexCount; i++)
-                        {
-                            float* f = (float*)(v + (long)i * me.Stride + me.NormalAt);
-                            double l = Math.Sqrt((double)f[0] * f[0] + (double)f[1] * f[1] + (double)f[2] * f[2]);
-                            if (!(l > 1e-6) || l > 1e6) { bw.Write(0f); bw.Write(1f); bw.Write(0f); }
-                            else { bw.Write((float)(f[0] / l)); bw.Write((float)(f[1] / l)); bw.Write((float)(f[2] / l)); }
-                        }
-                    if (me.UvAt >= 0)
-                        for (int i = 0; i < me.VertexCount; i++) { float tu, tv; me.Uv(v + (long)i * me.Stride, out tu, out tv); bw.Write(Fin(tu)); bw.Write(Fin(tv)); }
+                    foreach (float f in g.J.Pos) bw.Write(f); foreach (int i in g.J.Index) bw.Write(i); foreach (float f in g.J.Nor) bw.Write(f); foreach (float f in g.J.Uv) bw.Write(f);
                 }
             }
         }
@@ -371,7 +384,7 @@ namespace R3E
                     w.WriteLine("  " + t.FileName + " | " + (t.Info == null ? "?" : t.Info.Width + "x" + t.Info.Height + " | " + t.Info.Format) + " | " + (t.Name ?? "(name not stored)") + " | " + t.Status);
                 w.WriteLine(); w.WriteLine("MODELS");
                 foreach (var m in a.Models) w.WriteLine("  " + m.FileName + " | " + m.Parts.Count + " parts | " + m.Shapes.Count + " meshes | " + m.Materials.Count + " materials");
-                var bad = a.Meshes.Where(m => !m.Intact).ToList();
+                var bad = a.Meshes.Where(m => !m.Intact && !m.Helper).ToList();
                 if (bad.Count > 0) { w.WriteLine(); w.WriteLine("UNREADABLE MESHES (not exported)"); foreach (var m in bad) w.WriteLine("  mesh_" + m.Index.ToString("0000") + " " + m.Name + " | " + m.Problem); }
                 var fixedUp = a.Meshes.Where(m => m.Intact && m.Gaps > 0).ToList();
                 if (fixedUp.Count > 0) { w.WriteLine(); w.WriteLine("REPAIRED MESHES (estimated = the missing points were calculated from their neighbours)"); foreach (var m in fixedUp) w.WriteLine("  mesh_" + m.Index.ToString("0000") + " " + m.Name + " | " + m.Note); }

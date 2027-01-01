@@ -1,4 +1,4 @@
-﻿// Repairs what is cut out of car and skin files: image headers, runs of zeros in images, 255-byte gaps in meshes.
+// Repairs what is cut out of car and skin files: image headers, runs of zeros in images, 255-byte gaps in meshes.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -174,7 +174,7 @@ namespace R3E
                 if (t.Own != null) return t.Own;
                 t.Own = Store.Load(this, t); if (t.Own != null) return t.Own;
                 bool large = t.DataLen > 600000; if (large) while (!Heavy.Wait(100)) ZeroFill.Check(); else ZeroFill.Check();
-                try { t.Own = Rebuild(t); } finally { if (large) { Heavy.Release(); GC.Collect(); } }
+                bool flag = t.Name != null && t.Name.ToLowerInvariant().Contains(Flag.Name); try { t.Own = Rebuild(t); if (flag && t.Own != null && t.Info.Width == 4096 && t.Info.Height == 2048 && t.Size == 5592544) Flag.Fix(t.Own); } finally { if (large) { Heavy.Release(); GC.Collect(); } }
                 Store.Save(this, t); return t.Own;
             }
         }
@@ -199,7 +199,7 @@ namespace R3E
             static string Name(Archive a, Texture t)
             {
                 if (t.StoreName != null) return t.StoreName; byte[] s = a.Data.Slice(t.DataAt, t.DataLen);
-                using (var sha = System.Security.Cryptography.SHA1.Create()) { string k = BitConverter.ToString(sha.ComputeHash(s)).Replace("-", ""); return t.StoreName = System.IO.Path.Combine(dir, (t.Lost > 0 ? "v5_" : "v6_") + k + "_" + t.Size + "_" + t.HeadZeros + "_" + t.TailZeros + "_" + t.Lost + "_" + t.Info.Width + "x" + t.Info.Height + ".tex"); }
+                using (var sha = System.Security.Cryptography.SHA1.Create()) { string k = BitConverter.ToString(sha.ComputeHash(s)).Replace("-", ""); return t.StoreName = System.IO.Path.Combine(dir, "v10_" + (t.Name != null && t.Name.ToLowerInvariant().Contains(Flag.Name) ? "f_" : "") + k + "_" + t.Size + "_" + t.HeadZeros + "_" + t.TailZeros + "_" + t.Lost + "_" + t.Info.Width + "x" + t.Info.Height + ".tex"); }
             }
             public static bool Has(Archive a, Texture t) { try { return System.IO.File.Exists(Name(a, t)); } catch (Exception) { return false; } }
             public static byte[] Load(Archive a, Texture t)
@@ -339,7 +339,7 @@ namespace R3E
                     else if (z.Total == body && s.Length > 0) {
                         // the second copy may have to be rebuilt too and needs the turn that this texture holds
                         bool turn = t.DataLen > 600000; if (turn) Heavy.Release(); try { img = SecondCopy(t, body); } finally { if (turn) Heavy.Wait(); }
-                        if (img == null) { img = Search(t, t.Info, s); t.Note = "rebuilt"; if (t.Quality > 0.3) { img = null; t.Quality = 0; } } }
+                        if (img == null) { double raw; img = Search(t, t.Info, s, null, out raw); t.Note = "rebuilt"; if (t.Quality > 0.3) { img = null; t.Quality = 0; } } }
                 }
             }
             else
@@ -351,9 +351,36 @@ namespace R3E
                     if (s.Length <= body)
                     {
                         DdsInfo best = PickSize(t, s);
-                        img = Search(t, best, s); if (img != null) { t.Info = best; t.Note = s.Length == body ? "header rebuilt" : "rebuilt"; }
+                        ZeroFill tried = null; double raw; var first = best; var rest = new List<KeyValuePair<double, DdsInfo>>();
+                        if (s.Length < body)
+                        {   // a nearly black picture can fool the choice of the size: a quick look at the whole picture helps to choose
+                            double q0 = Quick(t, best, s, out tried); var tried0 = tried;
+                            if (q0 > 0.04) foreach (var c in Guess(t)) { if (c.Width == first.Width && c.Height == first.Height && c.Mips == first.Mips && c.Format == first.Format || Math.Max(c.Width, c.Height) > 8 * Math.Min(c.Width, c.Height)) continue; ZeroFill z2; double q = Quick(t, c, s, out z2); if (q < 2) rest.Add(new KeyValuePair<double, DdsInfo>(q, c)); if (q < q0 * 0.6) { q0 = q; best = c; tried = z2; } }
+                            if (q0 > 0.04) { best = first; tried = tried0; }
+                        }
+                        img = Search(t, best, s, tried, out raw);
+                        if (s.Length < body && raw > 0.04)
+                        {   // not clearly right: the first choice and the next best size get the long search too. Smoothing flatters a wrong size, so the numbers from before it are compared
+                            double q1 = t.Quality; var more = new List<DdsInfo>(); if (best != first) more.Add(first); var win = best; more.AddRange(rest.Where(x => x.Key < raw).OrderBy(x => x.Key).Select(x => x.Value).Where(x => x != win).Take(2)); if (Environment.GetEnvironmentVariable("R3E_TRACE") != null) Console.Error.WriteLine("chosen " + best.Width + "x" + best.Height + " raw " + raw);
+                            foreach (var c in more) { double r2; var other = Search(t, c, s, null, out r2); if (Environment.GetEnvironmentVariable("R3E_TRACE") != null) Console.Error.WriteLine("  also " + c.Width + "x" + c.Height + " raw " + r2); if (other != null && (img == null || r2 < raw * (c == first ? 1 : 0.6))) { raw = r2; img = other; best = c; q1 = t.Quality; } }
+                            t.Quality = q1;
+                        }
+                        t.Sure = best;
+                        if (img != null) { t.Info = best; t.Note = s.Length == body ? "header rebuilt" : "rebuilt"; }
                     }
                 }
+            }
+            if ((t.Lost == 1 || t.Lost == 2) && (img == null || t.Quality > 0.015) && s.Length < body + t.HeadZeros && KindOf(t.Info) >= 0)
+            {
+                var z = new ZeroFill(KindOf(t.Info), t.Info.Width, t.Info.Height, t.Info.Mips); if (z.Total == body && z.StretchAndStep(s, t.HeadZeros)) { z.Clean(40); double q = z.Disagreement(0, 3); if (q < 0.15 && (img == null || q < t.Quality * 0.8)) { img = z.Out; t.Quality = q; t.Note = "rebuilt"; } }
+            }
+            if (img != null && t.Quality > 0.03 && s.Length < body && Environment.GetEnvironmentVariable("NOTEAM") == null)
+            {
+                bool turn = t.DataLen > 600000; if (turn) Heavy.Release(); byte[] other; try { other = FromTeam(t, s, img, body); } finally { if (turn) Heavy.Wait(); } if (other != null) img = other;
+            }
+            if (img == null || t.Quality > 0.2)
+            {
+                bool turn = t.DataLen > 600000; if (turn) Heavy.Release(); byte[] other; try { other = FromSister(t, s, body); } finally { if (turn) Heavy.Wait(); } if (other != null) img = other;
             }
             if (img == null) throw new InvalidOperationException("this image could not be rebuilt");
             if (t.Quality > 0.15) t.Note += ", visible errors possible";
@@ -371,13 +398,20 @@ namespace R3E
                         }
                         if (all.Count > 1)
                         {
-                            double low = double.MaxValue;
-                            for (int k = 0; k < all.Count; k++)
+                            // a picture that is almost black tells little in its small levels: then larger ones decide between the sizes that are left
+                            var field = Enumerable.Range(0, all.Count).ToList(); int bytes = TryBytes;
+                            for (int round = 0; round < 3; round++, bytes *= 5)
                             {
-                                var c = all[k]; var z = new ZeroFill(KindOf(c), c.Width, c.Height, c.Mips); int top = 0, sum = 0;
-                                for (int m = c.Mips - 1; m >= 0 && sum < TryBytes; m--) { sum += z.Levels[m].Size; top = m; }
-                                double v = c.Mips < 3 ? 60 : z.Run(s, t.HeadZeros, t.TailZeros, s.Length == body ? 0 : top, TryPrune) ? z.Mismatch(s.Length == body ? 0 : top, s.Length == body ? 20 : 4) : 1e6;
-                                v = (v + (s.Length == body ? 0.1 : 2)) * (1 + (s.Length == body ? 0.01 : 0.04) * k); if (v < low) { low = v; best = c; }
+                                var mark = new Dictionary<int, double>();
+                                foreach (int k in field)
+                                {
+                                    var c = all[k]; var z = new ZeroFill(KindOf(c), c.Width, c.Height, c.Mips); int top = 0, sum = 0;
+                                    for (int m = c.Mips - 1; m >= 0 && sum < bytes; m--) { sum += z.Levels[m].Size; top = m; }
+                                    double v = c.Mips < 3 ? 60 : z.Run(s, t.HeadZeros, t.TailZeros, s.Length == body ? 0 : top, TryPrune) ? z.Mismatch(s.Length == body ? 0 : top, s.Length == body ? 20 : 4) : 1e6;
+                                    mark[k] = (v + (s.Length == body ? 0.1 : 2)) * (1 + (s.Length == body ? 0.01 : 0.04) * k); if (Environment.GetEnvironmentVariable("R3E_TRACE") != null) Console.Error.WriteLine("size " + c.Width + "x" + c.Height + " " + c.Format + " round " + round + " " + mark[k]);
+                                }
+                                double low = mark.Values.Min(); best = all[field.OrderBy(k => mark[k]).First()]; if (s.Length == body || low >= 1e5) break;
+                                field = field.Where(k => mark[k] < low * (round > 0 || low < 6 ? 3 : 1.5) + 0.5).ToList(); if (field.Count < 2) break;
                             }
                         }
             t.Sure = best; return best;
@@ -411,22 +445,32 @@ namespace R3E
             if (!had) Forget(o); if (at != body) return null; t.Quality = 0; t.Note = "taken from its second copy"; return r;
         }
 
-        /// <summary>Full search for the places where zeros were taken out; wider and slower when the first try does not fit.</summary>
-        static byte[] Search(Texture t, DdsInfo best, byte[] s)
+        /// <summary>How well a size fits: the narrow search only, nothing mended.</summary>
+        static double Quick(Texture t, DdsInfo c, byte[] s, out ZeroFill z)
         {
-            int kind = KindOf(best); ZeroFill done = null; double score = 2;
-            var wide = kind == 1 || kind == 2 ? new[] { 300f, 1500f, 5000f } : new[] { 600f, 2000f, 8000f };
-            foreach (float prune in wide)
+            z = null; int kind = KindOf(c); if (kind < 0) return 2; z = new ZeroFill(kind, c.Width, c.Height, c.Mips); float prune = kind == 1 || kind == 2 ? 300 : 600;
+            if (z.Run(s, t.HeadZeros, t.TailZeros, 0, prune, true)) return z.Disagreement(0, 3) + (z.Exact ? 0 : 0.005); z = null; return 2;
+        }
+
+        /// <summary>Full search for the places where zeros were taken out; wider and slower when the first try does not fit.</summary>
+        static byte[] Search(Texture t, DdsInfo best, byte[] s, ZeroFill tried, out double raw)
+        {
+            raw = 2; int kind = KindOf(best); ZeroFill done = null; double score = 2; bool blocks = kind == 1 || kind == 2;
+            // a wrong start gives high numbers; only then is a wider search worth its time. Some files also leave out repeated blocks (negative: search with those)
+            var wide = blocks ? new[] { 300f, 1500f, -1500f, 5000f } : new[] { 600f, 2000f, 8000f };
+            foreach (float step in wide)
             {
-                var z = new ZeroFill(kind, best.Width, best.Height, best.Mips); if (!z.Run(s, t.HeadZeros, t.TailZeros, 0, prune, prune < wide[wide.Length - 1])) continue;
+                float prune = Math.Abs(step); bool first = step == wide[0]; if (step < 0 && s.Length > 9000000) continue;
+                var z = first && tried != null ? tried : new ZeroFill(kind, best.Width, best.Height, best.Mips) { Repeats = step < 0 }; if (z != tried && !z.Run(s, t.HeadZeros, t.TailZeros, 0, prune, first || !blocks && step == wide[1])) continue;
                 double q = z.Disagreement(0, 3) + (z.Exact ? 0 : 0.005); if (q < score) { score = q; done = z; }
-                // a wrong start gives high numbers; only then is a wider search worth its time
-                if (q < 0.015 || z.Exact && q < 0.05 || prune > wide[0] && (q < 0.08 || s.Length > 6000000)) break;
+                if (score < 0.015 || done.Exact && score < 0.05 || !first && s.Length > 9000000) break;
             }
-            if (done == null) return null;
-            if (!done.Exact && score > 0.006 || score > 0.03) done.Mend(40);
+            if (done == null) return null; raw = score;
+            // all zeros found their place and the largest level agrees best: what differs in the small levels is fine detail (logos, letters), not damage
+            double top0 = done.Disagreement(0, 1); bool sound = done.Exact && top0 < 0.05 && top0 <= done.Disagreement(1, 1);
+            if (!sound && (!done.Exact && score > 0.006 || score > 0.03)) done.Mend(40);
             // a picture that came out poorly has coloured specks where bytes stand a little off; they are smoothed away
-            if (kind >= 3 || score > 0.03) done.Clean(40); if (done.Exact) done.Straighten();
+            if (kind >= 3 || score > 0.03 && !sound) done.Clean(40); if (!done.Exact && score > 0.03 && (kind == 1 || kind == 2)) done.Clean(56, true); if (done.Exact) done.Straighten();
             t.Quality = done.Disagreement(0, 3); return done.Out;
         }
 
@@ -452,11 +496,13 @@ namespace R3E
         /// Gaps in meshes are always 255 bytes (or a multiple): the end of a block that repeats earlier data.
         /// The bytes in front of a gap therefore occur earlier too, and what follows there is what is missing.
         /// </summary>
-        bool RepairMesh(Mesh m, long next)
+        bool RepairMesh(Mesh m, long next) { bool r = BestWay(m, next); if (r) { Remember(m); m.Across = m.Own != null && m.NormalAt >= 0 ? Crossed(m) : -1; } return r; }
+        bool OneWay(Mesh m, long next)
         {
-            forced = null; lastMiss = 0; if (!RepairFirst(m, next)) return false;
+            forced = null; plan = null; lastMiss = 0; if (!RepairFirst(m, next)) return false;
+            if (!oldWay && Environment.GetEnvironmentVariable("NOHIDDEN") == null) for (int go = 0; go < 4; go++) { bool a = Hidden(m, false), b = Hidden(m, true); if (!a && !b) break; }
             for (int go = 0; go < 3 && m.NormalAt >= 0 && m.Own != null && sizes.Count > 1 && Reseat(m); go++) { }
-            forced = null; return true;
+            forced = null; plan = null; return true;
         }
         int gapRate = -1;
         /// <summary>Size of a gap of k pieces: 255 bytes each, and in files that only shorten things, the share of 255 that the file takes away.</summary>
@@ -486,7 +532,7 @@ namespace R3E
                 RepairMesh(m, p.Value);
             }
         }
-        bool IsGap(long size) { if (Gap(1) == 255) return size % 255 == 0; long k = Math.Max(0, size * 256 / (255 * gapRate) - 1); while (Gap(k) < size) k++; return Gap(k) == size; }
+        bool IsGap(long size) { if (Gap(1) == 255) return size % 255 == 0 || Blocks(size); long k = Math.Max(0, size * 256 / (255 * gapRate) - 1); while (Gap(k) < size) k++; return Gap(k) == size; }
         /// <summary>One gap that was filled: where, how many bytes, and the first whole point behind it.</summary>
         sealed class Hole { public long At, Resume; public int Size; public bool Points; }
         [ThreadStatic] static List<Hole> sizes; [ThreadStatic] static int[] forced; [ThreadStatic] static long usedNext, usedMore; [ThreadStatic] static bool usedFix; [ThreadStatic] static long lastMiss;
@@ -525,19 +571,31 @@ namespace R3E
                 for (int s = -R; s <= R; s++) foreach (int t in mine[j]) { double e = Misfit(m, ix, t, from[j], to[j], s); if (e < 0) continue; double o = Misfit(m, ix, t, from[j], to[j], 0); if (o < 0) continue; now[j, s + R] += e; was[j, s + R] += o; tris[j, s + R]++; }
             }
             if (!any) return false;
+            // a section whose triangles fit well can still belong to a moved stretch: rows of equal straps fit at several places
+            var calm = new Dictionary<int, bool>();
+            Func<int, int, bool> also = (j, s) =>
+            {
+                bool r; if (calm.TryGetValue(j * 64 + s + R, out r)) return r; double e = 0; int seen = 0;
+                foreach (int t in mine[j]) { double x = Misfit(m, ix, t, from[j], to[j], s); if (x >= 0) { e += x; seen++; } }
+                return calm[j * 64 + s + R] = seen >= Math.Min(8, mine[j].Count * 0.5) && e < seen * 0.04;
+            };
             for (int i = 0; i + 1 < n; i++) for (int s = -R; s <= R; s++)
                 {
                     if (s == 0) continue; double w = 0, v = 0; int c = 0;
-                    for (int j = i; j + 1 < n && !firm[j]; j++)
+                    for (int j = i; j + 1 < n; j++)
                     {   // sections i..j are read s points further on, so they move s points to the front
-                        w += was[j, s + R]; v += now[j, s + R]; c += tris[j, s + R];
-                        int g0 = g[i].Size - s * st, g1 = g[j + 1].Size + s * st; if (g0 <= 0 || g1 <= 0 || c < 12 || w < c * 0.03 || v > w * 0.4) continue;
-                        double win = w - v; if (IsGap(g0)) win *= 1.04; if (IsGap(g1)) win *= 1.04; if (win > best) { best = win; pick = new[] { i, j + 1, g0, g1 }; }
+                        if (firm[j]) { if (Environment.GetEnvironmentVariable("NOCALM") != null || !also(j, s)) break; } else { w += was[j, s + R]; v += now[j, s + R]; c += tris[j, s + R]; }
+                        int g0 = g[i].Size - s * st, g1 = g[j + 1].Size + s * st, g2 = -1;
+                        // the last gap of the points can be a false one: it goes away, with the few bytes that were left over behind it
+                        if (g1 < 0 && j + 2 == n && g.Count > n && g1 + g[n].Size >= 0) { g2 = g1 + g[n].Size; g1 = 0; }
+                        if (g0 < 0 || g1 < 0 || g0 + g1 == 0 || c < 12 || w < c * 0.03 || v > w * 0.4) continue;
+                        double win = w - v; if (IsGap(g0)) win *= 1.04; if (IsGap(g1)) win *= 1.04;
+                        if (win > best) { best = win; var f = g.Select(x => x.Size).ToList(); f[i] = g0; f[j + 1] = g1; if (g2 >= 0) f[n] = g2; pick = f.Where(x => x != 0).ToArray(); }
                     }
                 }
             if (pick == null) return false;
             var keep = new { m.Own, m.Harm, m.Gaps, m.Note, m.Sphere, sizes, forced }; double before = Misfit(m);
-            forced = g.Select(x => x.Size).ToArray(); forced[pick[0]] = pick[2]; forced[pick[1]] = pick[3]; m.Own = null; m.Harm = null;
+            forced = pick; m.Own = null; m.Harm = null;
             long next = usedNext, left; budget = 60000000; effort = 800000000; bool ok = TryRepair(m, ref next, usedMore, false, usedFix, out left) && Misfit(m) < before * 0.9;
             if (ok) { keep.Own.Dispose(); return true; }
             if (m.Own != null && m.Own != keep.Own) m.Own.Dispose(); m.Own = keep.Own; m.Harm = keep.Harm; m.Gaps = keep.Gaps; m.Note = keep.Note; m.Sphere = keep.Sphere; m.Intact = true; m.Problem = null; sizes = keep.sizes; forced = keep.forced; return false;
@@ -553,7 +611,7 @@ namespace R3E
                 m.Units = new int[0]; if (Good(m, v)) sane++; m.Units = units;
             }
             if (sane > tries * 0.9 && unit < tries * 0.2) m.Units = new int[0];
-            budget = 60000000; effort = 800000000; small = false; if (TryAll(m, next)) return true; small = true; if (TryAll(m, next)) return true;
+            budget = 60000000; effort = 800000000; if (!smallFirst) { small = false; if (TryAll(m, next)) return true; } small = true; if (TryAll(m, next)) return true;
             long left; return TryRepair(m, ref next, 0, true, false, out left);
         }
         [ThreadStatic] static bool small; [ThreadStatic] static long budget, effort; [ThreadStatic] static int oddLast;
@@ -611,21 +669,23 @@ namespace R3E
             while (q < total)
             {
                 bool vert = q < vbytes; int unit = vert ? st : 4; var test = vert ? good : goodIx; long stop = vert ? vbytes : total;
-                if (s + unit <= have && test((long)(S + s))) { NativeBuffer.Copy(S + s, O + q, unit); q += unit; s += unit; continue; }
+                if (s + unit <= have && (plan == null || !plan.Any(pl => pl.At == q)) && test((long)(S + s))) { NativeBuffer.Copy(S + s, O + q, unit); q += unit; s += unit; continue; }
                 
                 // where does the data continue to make sense after a gap?
                 long bestLen = 0, bestC = 0, bestD = 0; int bestG = 0, anyG = 0; long resume = 0; int back = vert ? 2 * st : 400;
-                var room = new byte[255 * 8 + 4 * st + 1024];
+                var room = new byte[255 * 8 + 4 * st + 1024]; int planned = 0; if (plan != null) foreach (var pl in plan) if (pl.At == q) planned += pl.Size;
+                // blocks of 255 bytes, then those with some blocks of 256 (what the total does not explain with 255 tells how many there are)
+                var usual = new List<int>(); int extra = Gap(1) == 255 && miss > 0 && !plainSizes ? (int)(miss % 255) : 0; if (extra > 60) extra = 0; for (int k = 1; k < 9 && extra > 0; k++) for (int j = 1; j <= Math.Min(k, extra); j++) usual.Add(255 * k + j); int U = usual.Count;
                 fixed (byte* R = room)
-                    for (int need = 10; need >= 4 && anyG == 0; need -= 6) for (int turn = 1; turn < 480 && bestLen == 0; turn++)
+                    for (int need = 10; need >= 4 && anyG == 0; need -= 6) for (int turn0 = 1; turn0 < 480 + U && bestLen == 0; turn0++)
                     {
                         // usual gaps first, then one large hole that takes (nearly) everything that is missing
                         // and the small losses (or left-over bytes) that some newer files have
-                        long gl; bool odd = false;
-                        if (forced != null && sizes.Count < forced.Length) { if (turn > 1) break; gl = forced[sizes.Count]; odd = !IsGap(gl); }
+                        int turn = turn0 <= 8 ? turn0 : turn0 <= 8 + U ? 1000 + turn0 - 9 : turn0 - U; long gl; bool odd = false; if (planned > 0) { if (turn0 > 1) break; gl = planned; } else
+                        if (forced != null && sizes.Count < forced.Length) { if (turn > 1) break; gl = forced[sizes.Count]; odd = !IsGap(gl); }  else if (turn >= 1000) { if (forced != null && turn0 > 9 + U) break; gl = usual[turn - 1000]; }
                         else if (!small) { if (turn >= 80) break; gl = turn < 9 ? Gap(turn) : miss - Gap(turn - 9); }
-                        else if (turn < 4) gl = Gap(turn); else if (turn < 330) { gl = turn < 324 ? turn - 3 : Gap(turn - 320); odd = turn < 324; } else if (turn < 401) gl = miss - Gap(turn - 330); else { gl = 400 - turn; odd = true; }
-                        if (gl == 0 || anyG != 0 || !odd && (gl < 0 || gl > miss)) continue; int g = (int)gl;
+                        else if (turn < 4 || U > 0 && turn < 9) gl = Gap(turn); else if (turn < 330) { gl = turn < 324 ? turn - 3 : Gap(turn - 320); odd = turn < 324; } else if (turn < 401) gl = miss - Gap(turn - 330); else { gl = 400 - turn; odd = true; }
+                        if (gl == 0 || anyG != 0 && planned == 0 || !odd && (gl < 0 || gl > miss)) continue; int g = (int)gl;
                         // first unit that lies completely behind the gap, for a cut at the bad unit
                         long r0 = -1;
                         for (long u = q / unit * unit; u <= q + g + (g > 2040 || vert && g >= Gap(1) || forced != null ? 2048 : 2 * unit) && r0 < 0; u += unit)
@@ -634,10 +694,10 @@ namespace R3E
                             for (long w = u; w < u + need * unit && w < stop && fine; w += unit, seen++) { long sv = s + w - q - g; fine = sv >= 0 && sv + unit <= have && test((long)(S + sv)); }
                             if (fine && seen >= Math.Min(need, (stop - u + unit - 1) / unit)) r0 = u;
                         }
-                        if (r0 < 0) continue; if (forced == null && g > 2040 && !grown && more > 0 && g + more <= miss) { grown = true; g += (int)more; r0 += more; if (r0 >= stop) r0 = stop; }
+                        if (planned > 0) r0 = Math.Min(stop, q + g); if (r0 < 0) continue; if (planned == 0 && forced == null && g > 2040 && !grown && more > 0 && g + more <= miss) { grown = true; g += (int)more; r0 += more; if (r0 >= stop) r0 = stop; }
                         if (forced == null && anyG == 0 && odd && g > 0 && ++oddSeen == oddLast && more > 0 && more < 2048 && more % st == 0 && !grown) { grown = true; g += (int)more; r0 = Math.Min(stop, r0 + more); }
                         if (anyG == 0) { anyG = g; resume = r0; }
-                        if (g > 2040 || g < 0 || g < Gap(1) || budget <= 0) break; long cMin = Math.Max(16, q - back), cMax = Math.Min(q + unit, stop);
+                        if (g > 2040 || g < 0 || g < Gap(1) || budget <= 0) break; long cMin = Math.Max(16, q - (planned > 0 ? Math.Max(24, 3 * unit) : back)), cMax = Math.Min(q + (planned > 0 ? Math.Max(24, 2 * unit) : unit), stop);
                         // stored bytes up to the end of the bad unit, in output positions
                         // the stored bytes of the bad unit are laid behind the finished output, so that everything before c can be read in one piece
                         NativeBuffer.Copy(S + s, O + q, Math.Max(0, Math.Min(cMax - q, have - s)));
@@ -719,7 +779,7 @@ namespace R3E
                 long tail = Math.Min(total - vbytes, 4L * 3 * 8); lostI.Add(total - vbytes - tail); lostI.Add(total - vbytes); whole = true;
             }
             if (!whole) { if (ball && !float.IsNaN(sp[0] + sp[1] + sp[2]) && Math.Abs(sp[0]) + Math.Abs(sp[1]) + Math.Abs(sp[2]) < 1e4f) m.Hint = new[] { sp[0], sp[1], sp[2], sp[3] }; left = miss; m.Problem ="geometry is damaged in the game file (" + gaps + " gaps, " + miss + " bytes unexplained)"; own.Dispose(); return false; }
-            m.Own = own; m.Sphere = new[] { sp[0], sp[1], sp[2], sp[3] };
+            m.Own = own; m.LostSet = lostV.ToArray(); m.Sphere = new[] { sp[0], sp[1], sp[2], sp[3] };
             for (int k = 0; k + 1 < lostI.Count; k += 2) if (lostI[k + 1] > lostI[k]) harm.Ranges.Add(new[] { (int)(lostI[k] / 4), (int)((lostI[k + 1] + 3) / 4) });
             harm.Maybe.ExceptWith(lostV); if (lostV.Count > 0 || harm.Ranges.Count > 0 || harm.Maybe.Count > 0 || harm.Copies.Count > 0) m.Harm = harm;          // completed by Heal when all meshes are known
             m.Gaps = gaps; m.Intact = true; m.Problem = null; m.Note = gaps + (gaps == 1 ? " gap rebuilt" : " gaps rebuilt");return true;

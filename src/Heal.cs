@@ -1,4 +1,4 @@
-﻿// Finds the true place of points and triangles that are missing in repaired meshes.
+// Finds the true place of points and triangles that are missing in repaired meshes.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -42,10 +42,10 @@ namespace R3E
     {
         void HealAll()
         {
-            var todo = Meshes.Where(m => m.Intact && m.Harm != null).ToList(); if (todo.Count == 0) return; var first = todo.ToDictionary(m => m, m => m.IndexCount / 3);
+            var todo = Meshes.Where(m => m.Intact && m.Harm != null).ToList(); if (todo.Count == 0) return; var first = todo.ToDictionary(m => m, m => m.IndexCount / 3); foreach (var m in todo) m.Stored = m.IndexCount / 3;
             if (rawOpen) return; try { UseTwins(todo); } catch (Exception) { } todo.RemoveAll(m => m.Harm == null);
             var sure = new Dictionary<Mesh, bool[]>(); front.Clear(); foreach (var m in todo) { var d = new bool[m.VertexCount]; int fv = m.VertexCount; foreach (int v in Doubtful(m)) { d[v] = true; fv = Math.Min(fv, v); } sure[m] = d; front[m] = new[] { m.Harm.Ranges.Count == 0 ? m.IndexCount / 3 : m.Harm.Ranges.Min(r => r[0]) / 3, fv }; }
-            try { UseBrothers(todo); } catch (Exception) { } todo.RemoveAll(m => m.Harm == null); if (todo.Count == 0) { foreach (var kv in sure) Sheets(kv.Key, kv.Value); return; }
+            try { UseOrders(todo); } catch (Exception) { } foreach (var m in todo) if (m.Harm == null) sure.Remove(m); todo.RemoveAll(m => m.Harm == null); try { UseBrothers(todo); } catch (Exception) { } todo.RemoveAll(m => m.Harm == null); try { UseMates(todo, sure); } catch (Exception) { } todo.RemoveAll(m => m.Harm == null); if (todo.Count == 0) { foreach (var kv in sure) Sheets(kv.Key, kv.Value); return; }
             Parallel.ForEach(todo, new ParallelOptions { MaxDegreeOfParallelism = Limits.Threads }, m =>
             {
                 try { Heal(m, Meshes); }
@@ -54,8 +54,8 @@ namespace R3E
                     var h = m.Harm; h.Open = h.Points; h.Missing = new bool[m.IndexCount / 3 + 1]; foreach (var r in h.Ranges) for (int t = r[0] / 3; t <= (r[1] - 1) / 3 && t < h.Missing.Length; t++) h.Missing[t] = true;
                 }
             });
-            var healed = new Dictionary<Mesh, HashSet<int>>(); foreach (var m in todo) { Finish(m); healed[m] = m.Harm.Points; m.Harm = null; }
-            if (Environment.GetEnvironmentVariable("NOSHIFT") == null) foreach (var m in todo) try { Renumber(m); } catch (Exception) { }
+            var healed = new Dictionary<Mesh, HashSet<int>>(); foreach (var m in todo) { Finish(m); healed[m] = m.Harm.Points; m.Shaky = new HashSet<int>(m.Harm.Points); bool[] sh; if (sure.TryGetValue(m, out sh)) for (int i = 0; i < sh.Length; i++) if (sh[i]) m.Shaky.Add(i); m.Harm = null; }
+            if (Environment.GetEnvironmentVariable("NOSHIFT") == null) foreach (var m in todo) try { Drift(m); Renumber(m); } catch (Exception) { }
             foreach (var m in todo) try { Zeros(m, healed[m]); } catch (Exception) { }
             foreach (var m in todo) if (!Replace(m)) try { Graft(m, healed[m]); } catch (Exception) { }
             if (Environment.GetEnvironmentVariable("NORELAX") == null) foreach (var kv in sure) if (kv.Key.Intact && (kv.Key.Note == null || !kv.Key.Note.StartsWith("replaced", StringComparison.Ordinal) && !kv.Key.Note.Contains("made again"))) { HashSet<int> h; healed.TryGetValue(kv.Key, out h); try { Relax(kv.Key, kv.Value, h); } catch (Exception) { } }
@@ -157,6 +157,7 @@ namespace R3E
                 }
                 var use = flat.Values.OrderBy(i => i).ToList(); if (use.Count < 4) continue;
                 var X = use.Select(i => (double)Vec.Dot(P[i] - c, A1)).ToArray(); var Y = use.Select(i => (double)Vec.Dot(P[i] - c, A2)).ToArray();
+                Corner(m, pts, P, use, ref X, ref Y, c, A1, A2);
                 var tris = Delaunay(X, Y); if (tris.Count < 2) continue;
                 int Nn = use.Count; long vb = (long)Nn * st; var buf = new NativeBuffer(vb + 4L * 3 * tris.Count);
                 for (int k = 0; k < Nn; k++) { var src = pts[use[k]]; byte* v = buf.Ptr + (long)k * st; for (int q = 0; q < st; q++) v[q] = src[q]; float* f = (float*)(v + m.NormalAt); f[0] = n.X; f[1] = n.Y; f[2] = n.Z; float* ps = (float*)(v + m.PosAt); float dd = (ps[0] - c.X) * n.X + (ps[1] - c.Y) * n.Y + (ps[2] - c.Z) * n.Z; ps[0] -= dd * n.X; ps[1] -= dd * n.Y; ps[2] -= dd * n.Z; }      /* the few good points scatter a little around the glass: laid onto one plane the cover has no folds */
@@ -171,6 +172,30 @@ namespace R3E
             }
         }
 
+        /// <summary>
+        /// A cover closed over few points can lack one corner: a long edge then cuts across it. Its two neighbours, made longer, meet in the corner.
+        /// Used only when the corner lies inside the ball that the file stores for the part.
+        /// </summary>
+        void Corner(Mesh m, List<byte[]> pts, List<Vec> P, List<int> use, ref double[] X, ref double[] Y, Vec c, Vec A1, Vec A2)
+        {
+            if (m.Sphere == null || m.UvAt < 0) return; double[] x = X, y = Y; int n = x.Length; if (n < 5) return;
+            var order = Enumerable.Range(0, n).OrderBy(i => x[i]).ThenBy(i => y[i]).ToList(); var hull = new List<int>(); Func<int, int, int, double> turn = (p, q, r) => (x[q] - x[p]) * (y[r] - y[p]) - (y[q] - y[p]) * (x[r] - x[p]);
+            for (int pass = 0; pass < 2; pass++) { int from = hull.Count; foreach (int i in order) { while (hull.Count >= from + 2 && turn(hull[hull.Count - 2], hull[hull.Count - 1], i) <= 0) hull.RemoveAt(hull.Count - 1); hull.Add(i); } hull.RemoveAt(hull.Count - 1); order.Reverse(); }
+            int H = hull.Count; if (H < 4) return; double area = 0, wide = 0; for (int k = 0; k < H; k++) { int p = hull[k], q = hull[(k + 1) % H]; area += x[p] * y[q] - x[q] * y[p]; foreach (int r in hull) wide = Math.Max(wide, Math.Sqrt((x[p] - x[r]) * (x[p] - x[r]) + (y[p] - y[r]) * (y[p] - y[r]))); } area /= 2;
+            // the wide end of a cut-off corner; tiny edges next to it do not tell a direction, the next one that is long enough does
+            double bestAdd = 0, bx = 0, by = 0; for (int k = 0; k < H; k++)
+            {
+                int p = hull[k], q = hull[(k + 1) % H]; double len = Math.Sqrt((x[p] - x[q]) * (x[p] - x[q]) + (y[p] - y[q]) * (y[p] - y[q])); if (len < 0.25 * wide) continue; int p0 = -1, q0 = -1;
+                for (int z = 1; z < H - 1 && p0 < 0; z++) { int o = hull[(k - z + H) % H]; if (o != q && Math.Sqrt((x[p] - x[o]) * (x[p] - x[o]) + (y[p] - y[o]) * (y[p] - y[o])) > 0.12 * wide) p0 = o; } for (int z = 2; z < H && q0 < 0; z++) { int o = hull[(k + z) % H]; if (o != p && Math.Sqrt((x[q] - x[o]) * (x[q] - x[o]) + (y[q] - y[o]) * (y[q] - y[o])) > 0.12 * wide) q0 = o; } if (p0 < 0 || q0 < 0) continue;
+                double ax = x[p] - x[p0], ay = y[p] - y[p0], cx = x[q] - x[q0], cy = y[q] - y[q0], det = ax * cy - ay * cx; if (Math.Abs(det) < 1e-12) continue; double s = ((x[q] - x[p]) * cy - (y[q] - y[p]) * cx) / det, w = ((x[q] - x[p]) * ay - (y[q] - y[p]) * ax) / det; if (s <= 0 || w <= 0) continue;
+                double nx = x[p] + s * ax, ny = y[p] + s * ay, add = Math.Abs((x[q] - x[p]) * (ny - y[p]) - (y[q] - y[p]) * (nx - x[p])) / 2; if (add < 0.03 * area || add > 0.25 * area || add < bestAdd) continue;
+                var v = c + Times(A1, (float)nx) + Times(A2, (float)ny); if ((v - new Vec(m.Sphere[0], m.Sphere[1], m.Sphere[2])).Length > m.Sphere[3] * 1.02f) continue; bestAdd = add; bx = nx; by = ny;
+            }
+            if (bestAdd == 0) return; var a = new double[3, 5]; for (int i = 0; i < n; i++) fixed (byte* b = pts[use[i]]) { float u, v; m.Uv(b, out u, out v); double[] g = { x[i], y[i], 1 }; for (int r = 0; r < 3; r++) { for (int e = 0; e < 3; e++) a[r, e] += g[r] * g[e]; a[r, 3] += g[r] * u; a[r, 4] += g[r] * v; } } for (int r = 0; r < 3; r++) a[r, r] += 1e-9;
+            var uv = Solve(a, 3, 2); if (uv == null) return; int near = Enumerable.Range(0, n).OrderBy(i => (x[i] - bx) * (x[i] - bx) + (y[i] - by) * (y[i] - by)).First(); var made = (byte[])pts[use[near]].Clone(); var at = c + Times(A1, (float)bx) + Times(A2, (float)by);
+            fixed (byte* b = made) { float* z = (float*)(b + m.PosAt); z[0] = at.X; z[1] = at.Y; z[2] = at.Z; SetUv(m, b, (float)(uv[0] * bx + uv[1] * by + uv[2]), (float)(uv[3] * bx + uv[4] * by + uv[5])); }
+            use.Add(pts.Count); pts.Add(made); P.Add(at); X = x.Concat(new[] { bx }).ToArray(); Y = y.Concat(new[] { by }).ToArray();
+        }
         /// <summary>
         /// Glass and tiny parts (gauge needles) often store point directions that lean far away from their own surface:
         /// the game bends them for its reflections. In a 3D program that shows as patchy dark shading, so these parts get
@@ -327,6 +352,51 @@ namespace R3E
         }
 
         /// <summary>
+        /// Some lists slip against their points by one or two again and again (the front wheels of the 911 GT3 R in the second detail level).
+        /// The whole list is looked at in one go: which row of small moves makes the triangles lie on their points with the fewest changes?
+        /// </summary>
+        bool Drift(Mesh m)
+        {
+            if (!m.Intact || m.NormalAt < 0 || m.IndexCount < 600 || m.BoneAt >= 0) return false; byte* V = VertexData(m); uint* ix = IndexData(m); int T = m.IndexCount / 3, N = m.VertexCount, st = m.Stride; const int S = 8, W = 2 * S + 1;
+            Func<int, Vec> P = v => { float* f = (float*)(V + (long)v * st + m.PosAt); return new Vec(f[0], f[1], f[2]); };
+            Func<int, Vec> Nm = v => { float* f = (float*)(V + (long)v * st + m.NormalAt); return new Vec(f[0], f[1], f[2]); };
+            Func<long, long, long, float> lies = (a, b, c) =>
+            {   // longest side when the triangle lies on its points, -1 when not
+                if (a < 0 || b < 0 || c < 0 || a >= N || b >= N || c >= N || a == b || b == c || a == c) return -1; Vec A = P((int)a), B = P((int)b), C = P((int)c); var n = Vec.Cross(B - A, C - A); float l = n.Length; if (!(l > 1e-14f)) return -1;
+                foreach (long v in new[] { a, b, c }) { var d = Nm((int)v); float ld = d.Length; if (!(ld > 1e-6f) || Math.Abs(Vec.Dot(n, d)) < 0.5f * l * ld) return -1; } return Math.Max((A - B).Length, Math.Max((B - C).Length, (C - A).Length));
+            };
+            int off = 0; var sides = new List<float>(); for (int t = 0; t < T; t++) { float l = lies(ix[3 * t], ix[3 * t + 1], ix[3 * t + 2]); if (l < 0) off++; else sides.Add(l); }
+            if (off < 20 || sides.Count < 50) return false; sides.Sort(); float big = 8 * sides[sides.Count / 2];
+            Func<int, int, float> cost = (t, s) => { float l = lies((long)ix[3 * t] + s, (long)ix[3 * t + 1] + s, (long)ix[3 * t + 2] + s); return (l < 0 ? 1f : l > big ? 0.7f : 0f) + 0.002f * Math.Abs(s); };
+            var sum = new float[W]; for (int k = 0; k < W; k++) sum[k] = k == S ? 0 : 4; var way = new byte[(long)T * W];
+            for (int t = 0; t < T; t++)
+            {
+                int low = 0; for (int k = 1; k < W; k++) if (sum[k] < sum[low]) low = k; float jump = sum[low] + 4; var next = new float[W];
+                for (int k = 0; k < W; k++) { bool stay = sum[k] <= jump; way[(long)t * W + k] = (byte)(stay ? k : low); next[k] = (stay ? sum[k] : jump) + cost(t, k - S); } sum = next;
+            }
+            int at = 0; for (int k = 1; k < W; k++) if (sum[k] < sum[at]) at = k; var move = new int[T]; for (int t = T - 1; t >= 0; t--) { move[t] = at - S; at = way[(long)t * W + at]; }
+            // each moved stretch must earn it: wrong in good part as it is, right nearly everywhere once moved
+            int runs = 0; for (int t = 0; t < T; ) { int e = t; while (e < T && move[e] == move[t]) e++; if (move[t] != 0) { int w0 = 0, w1 = 0; for (int q = t; q < e; q++) { if (cost(q, 0) > 0.5f) w0++; if (cost(q, move[t]) > 0.5f) w1++; } if (w0 < 10 || w0 * 4 < e - t || w1 * 3 > w0 || w1 * 5 > e - t) { for (int q = t; q < e; q++) move[q] = 0; } else runs++; } t = e; }
+            if (runs == 0) return false;
+            // the move of a point: what most of its triangles say; triangles that reach back into an earlier stretch are joined point by point
+            var says = new Dictionary<uint, int[]>(); for (int t = 0; t < T; t++) if (cost(t, move[t]) < 0.5f) for (int k = 0; k < 3; k++) { int[] c; uint v = ix[3 * t + k]; if (!says.TryGetValue(v, out c)) says[v] = c = new int[W]; c[move[t] + S]++; }
+            var of = new Dictionary<uint, int>(); foreach (var kv in says) { int b = S; for (int k = 0; k < W; k++) if (kv.Value[k] > kv.Value[b]) b = k; of[kv.Key] = b - S; }
+            var neu = new uint[3 * T]; int left = 0, moved = 0;
+            for (int t = 0; t < T; t++)
+            {
+                long a = ix[3 * t], b = ix[3 * t + 1], c = ix[3 * t + 2]; int s = move[t]; long x = a + s, y = b + s, z = c + s; float l = lies(x, y, z);
+                if (l < 0 || l > big)
+                {
+                    int p, q, r; if (!of.TryGetValue((uint)a, out p)) p = s; if (!of.TryGetValue((uint)b, out q)) q = s; if (!of.TryGetValue((uint)c, out r)) r = s; float l2 = lies(a + p, b + q, c + r);
+                    if (l2 >= 0 && l2 <= big) { x = a + p; y = b + q; z = c + r; l = l2; } else { float l0 = lies(a, b, c); if (l0 >= 0 && l0 <= big || l < 0) { x = a; y = b; z = c; l = l0; } }
+                }
+                if (l < 0) left++; if (x != a || y != b || z != c) moved++; neu[3 * t] = (uint)x; neu[3 * t + 1] = (uint)y; neu[3 * t + 2] = (uint)z;
+            }
+            if (Environment.GetEnvironmentVariable("R3E_TRACE") != null) Console.Error.WriteLine("drift " + (m.Name ?? "").Split('/').Last() + " off " + off + " left " + left + " moved " + moved + " of " + T + " runs " + runs + " | " + System.IO.Path.GetDirectoryName(Path).Split((char)92).Last());
+            if (moved < 10 || left >= off) return false;
+            for (int k = 0; k < 3 * T; k++) ix[k] = neu[k]; m.Note += ", " + moved + " triangles joined to their right points again"; return true;
+        }
+        /// <summary>
         /// After a gap the points can come out a few places off: every triangle behind it then joins wrong points, and the part is torn
         /// into spikes. Such a stretch is found because its triangles fit the stored point directions again when all their numbers
         /// are moved by the same amount; they are joined to those points.
@@ -349,13 +419,19 @@ namespace R3E
             // only a triangle that clearly lies across its own points is wrong (a long one on a flat panel is fine), and only behind the first damaged point
             int fv = 0; int[] fr; if (front.TryGetValue(m, out fr)) fv = fr[1];
             Func<int, bool> behind = t => ix[3 * t] >= fv || ix[3 * t + 1] >= fv || ix[3 * t + 2] >= fv;
-            Func<int, bool> bad0 = t => { float l = len(t, 0); if (behind(t)) return l < 0 || !fits(t, 0) && l > 1.5f * md || l > 4 * md; return !good(t, 0); };
+            Func<int, bool> bad0 = t => { float l = len(t, 0); if (behind(t)) return l < 0 || !fits(t, 0) && (l > 1.5f * md || l > 4 * md); return !good(t, 0); };
             int W = Math.Max(24, Math.Min(200, T / 20)); var shift = new int[T]; int moved = 0;
             for (int t0 = 0; t0 < T; t0 += W / 2)
             {
                 int t1 = Math.Min(T, t0 + W), n = t1 - t0; if (n < 12) break; int g0 = 0; for (int t = t0; t < t1; t++) if (!bad0(t)) g0++; if (g0 * 10 >= n * 6) continue;
                 int best = 0, gb = g0; for (int s = -S; s <= S; s++) { if (s == 0) continue; int g = 0; for (int t = t0; t < t1 && g + (t1 - t) > gb; t++) if (good(t, s)) g++; if (g > gb) { gb = g; best = s; } }
                 bool ahead = true; for (int t = t0; t < t1 && ahead; t++) if (behind(t)) ahead = false; if (best == 0 || gb * 10 < n * 6 || gb - g0 < Math.Max(6, n / 4)) continue; if (ahead && (gb * 20 < n * 19 || Math.Abs(best) > 16)) continue;
+                // long triangles that fit their points are the straps of a net or the sides of a tube, not damage: a move must make them clearly shorter
+                if (Environment.GetEnvironmentVariable("NOLONG") == null)
+                {
+                    int fit0 = 0; var l0 = new List<float>(); var l1 = new List<float>(); for (int t = t0; t < t1; t++) { if (fits(t, 0)) fit0++; if (!bad0(t) || !good(t, best)) continue; float x = len(t, 0); if (x < 0) x = float.MaxValue; l0.Add(x); l1.Add(len(t, best)); }
+                    l0.Sort(); l1.Sort(); if (l0.Count == 0 || fit0 * 10 >= n * 6 && l0[l0.Count / 2] < 3 * l1[l1.Count / 2] || fit0 * 10 >= n * 8 && l0[l0.Count / 2] < 1.3f * sz[(int)(sz.Count * 0.9)]) continue;
+                }
                 for (int t = t0; t < t1; t++) if (shift[t] == 0 && good(t, best) && bad0(t)) shift[t] = best;
             }
             // each stored point number gets the shift its own stretch has (votes of the triangles that fit); a triangle across two stretches is joined point by point
@@ -447,24 +523,45 @@ namespace R3E
                 foreach (uint v in new[] { a, b, c }) { float* f = (float*)(V + (long)v * st + m.NormalAt); var d = new Vec(f[0], f[1], f[2]); float ld = d.Length; s += ld > 1e-6f ? Math.Abs(Vec.Dot(n, d)) / (l * ld) : 1; }
                 F[t] = s / 3;
             }
+            // a triangle that faces the same way as each of its three points, on the side the whole part uses, is right however long it is (the flat sides of a square tube)
+            var fine = new bool[T];
+            if (E("NOFINE"))
+            {
+                var lo = new float[T]; var hi = new float[T]; int plus = 0, minus = 0;
+                for (int t = 0; t < T; t++)
+                {
+                    if (!(L[t] > 0)) continue; Vec p = pos(ix[3 * t]); var n = Vec.Cross(pos(ix[3 * t + 1]) - p, pos(ix[3 * t + 2]) - p); float l = n.Length; if (!(l > 1e-12f)) continue; lo[t] = 1; hi[t] = -1;
+                    for (int k = 0; k < 3; k++) { float* f = (float*)(V + (long)ix[3 * t + k] * st + m.NormalAt); var d = new Vec(f[0], f[1], f[2]); float ld = d.Length, c = ld > 1e-6f ? Vec.Dot(n, d) / (l * ld) : 0; if (!(c >= -2)) c = 0; lo[t] = Math.Min(lo[t], c); hi[t] = Math.Max(hi[t], c); }
+                    if (lo[t] > 0.7f) plus++; else if (hi[t] < -0.7f) minus++;
+                }
+                Func<int, bool> known = t => { for (int k = 0; k < 3; k++) { uint v = ix[3 * t + k]; if (v >= doubt.Length || doubt[v] || Odd(V + (long)v * st + m.PosAt)) return false; } return true; };
+                bool up = plus >= 5 * minus, down = minus >= 5 * plus; var agrees = new bool[T];
+                if (up != down) for (int t = 0; t < T; t++) { agrees[t] = L[t] > 0 && (up ? lo[t] > 0.35f : hi[t] < -0.35f); fine[t] = agrees[t] && known(t); }
+                // with a rebuilt point it needs a neighbour in the list of about the same length on a shared edge
+                var first = (bool[])fine.Clone();
+                for (int t = 0; t < T; t++) if (agrees[t] && !first[t]) for (int q = Math.Max(0, t - 4); q < Math.Min(T, t + 5) && !fine[t]; q++)
+                        {
+                            if (!first[q] || L[t] > 1.3f * L[q]) continue; int same = 0; for (int k = 0; k < 3; k++) for (int j = 0; j < 3; j++) if (ix[3 * t + k] == ix[3 * q + j]) same++; if (same >= 2) fine[t] = true;
+                        }
+            }
             // compared with the triangles stored around it: much longer, and lying across the directions of its own points
             var cut = new bool[T]; int count = 0; var w = new List<float>(64);
             for (int t = 0; t < T; t++)
             {
                 if (L[t] < 0 || float.IsNaN(L[t])) { cut[t] = true; count++; continue; } bool odd = Odd(V + (long)ix[3 * t] * st + m.PosAt) || Odd(V + (long)ix[3 * t + 1] * st + m.PosAt) || Odd(V + (long)ix[3 * t + 2] * st + m.PosAt); if (F[t] >= 0.5f && !odd) continue;
                 w.Clear(); for (int span = 30; span <= 240 && w.Count < 6; span *= 2) { w.Clear(); for (int q = Math.Max(0, t - span); q < Math.Min(T, t + span + 1); q++) if (q != t && L[q] > 1e-6f) w.Add(L[q]); } if (w.Count < 6) continue; w.Sort(); float md = w[w.Count / 2];      // triangles squeezed to a point say nothing about size
-                if (md > 0 && L[t] > md * (odd ? 2.5f : 5)) { cut[t] = true; count++; }
+                if (md > 0 && !fine[t] && L[t] > md * (odd ? 2.5f : 5)) { cut[t] = true; count++; }
             }
             // behind the first damaged point: a large triangle that lies at an angle to its own points, against the size of the triangles that are certainly sound
             int[] fr0; if (Environment.GetEnvironmentVariable("NOBIG") == null && front.TryGetValue(m, out fr0))
             {
                 var sz = new List<float>(); for (int t = 0; t < T; t++) if (L[t] > 0 && F[t] >= 0.8f) sz.Add(L[t]);
                 if (sz.Count >= 30) { sz.Sort(); float sm = sz[sz.Count / 2], big = sz[(int)(sz.Count * 0.98)]; float fmax = 0; int fn = 0; for (int t = 0; t < T; t++) if (L[t] > 0 && ix[3 * t] < fr0[1] && ix[3 * t + 1] < fr0[1] && ix[3 * t + 2] < fr0[1]) { fn++; fmax = Math.Max(fmax, L[t]); } if (fn < 50 || fn < T * 0.15f) fmax = float.MaxValue;      /* too little sound part to compare with: do not judge */      /* the longest triangle where the part is certainly sound */
-                    for (int t = 0; t < T; t++) if (!cut[t] && E("NOSLANT") && L[t] > 0.2f && F[t] < 0.5f && L[t] > Math.Max(3 * sm, big) && (ix[3 * t] >= fr0[1] || ix[3 * t + 1] >= fr0[1] || ix[3 * t + 2] >= fr0[1])) { cut[t] = true; count++; }
+                    for (int t = 0; t < T; t++) if (!cut[t] && !fine[t] && E("NOSLANT") && L[t] > 0.2f && F[t] < 0.5f && L[t] > Math.Max(3 * sm, big) && (ix[3 * t] >= fr0[1] || ix[3 * t + 1] >= fr0[1] || ix[3 * t + 2] >= fr0[1])) { cut[t] = true; count++; }
                     // far longer than nearly every sound triangle and built on a rebuilt point: the point was joined to the wrong side of the part
-                    for (int t = 0; t < T; t++) if (!cut[t] && E("NOLONG") && L[t] > 0.2f && L[t] > 8 * sm && F[t] < 0.7f && (ix[3 * t] >= fr0[1] || ix[3 * t + 1] >= fr0[1] || ix[3 * t + 2] >= fr0[1])) { cut[t] = true; count++; }      /* very long and not lying flat on its own points */
+                    for (int t = 0; t < T; t++) if (!cut[t] && !fine[t] && E("NOLONG") && L[t] > 0.2f && L[t] > 8 * sm && F[t] < 0.7f && (ix[3 * t] >= fr0[1] || ix[3 * t + 1] >= fr0[1] || ix[3 * t + 2] >= fr0[1])) { cut[t] = true; count++; }      /* very long and not lying flat on its own points */
                     Func<int, bool> Bent = t => { if (m.NormalAt < 0) return false; float lo = 1; for (int e = 0; e < 3; e++) { float* na = (float*)(V + (long)ix[3 * t + e] * st + m.NormalAt), nb = (float*)(V + (long)ix[3 * t + (e + 1) % 3] * st + m.NormalAt); float la = (float)Math.Sqrt(na[0] * na[0] + na[1] * na[1] + na[2] * na[2]), lb = (float)Math.Sqrt(nb[0] * nb[0] + nb[1] * nb[1] + nb[2] * nb[2]); if (la > 1e-6f && lb > 1e-6f) lo = Math.Min(lo, (na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2]) / (la * lb)); } return lo < 0.9f; };      /* its points do not all face one way */
-                    for (int t = 0; t < T; t++) if (!cut[t] && E("NOHUGE") && L[t] > 0.5f && L[t] > 4 * sm && (ix[3 * t] >= fr0[1] || ix[3 * t + 1] >= fr0[1] || ix[3 * t + 2] >= fr0[1])) { bool d = false; for (int k = 0; k < 3; k++) { uint v = ix[3 * t + k]; if (v < doubt.Length && doubt[v]) d = true; } if ((L[t] > 1.5f * big && d || L[t] > 1.6f * big && L[t] > 8 * sm && Bent(t)) && L[t] > 1.3f * fmax) { cut[t] = true; count++; } }
+                    for (int t = 0; t < T; t++) if (!cut[t] && !fine[t] && E("NOHUGE") && L[t] > 0.5f && L[t] > 4 * sm && (ix[3 * t] >= fr0[1] || ix[3 * t + 1] >= fr0[1] || ix[3 * t + 2] >= fr0[1])) { bool d = false; for (int k = 0; k < 3; k++) { uint v = ix[3 * t + k]; if (v < doubt.Length && doubt[v]) d = true; } if ((L[t] > 1.5f * big && d || L[t] > 1.6f * big && L[t] > 8 * sm && Bent(t)) && L[t] > 1.3f * fmax) { cut[t] = true; count++; } }
                     // a long triangle whose own points face very different ways joins a wall to a floor: wrong
                     if (m.NormalAt >= 0 && Environment.GetEnvironmentVariable("TWIST") != null)      /* off: low-detail shells have smooth directions across sharp corners */
                         for (int t = 0; t < T; t++)
@@ -486,7 +583,7 @@ namespace R3E
                         if (hs.Count >= 50)
                         {
                             hs.Sort(); float wide = Math.Max(hs[(int)(hs.Count * 0.99)] * 2.5f, 0.5f * sm);
-                            float p99 = hs[(int)(hs.Count * 0.99)]; for (int t = 0; t < T; t++) if (!cut[t] && L[t] > 0.2f && H[t] > wide && (F[t] < 0.6f || H[t] > 8 * p99) && (ix[3 * t] >= fr0[1] || ix[3 * t + 1] >= fr0[1] || ix[3 * t + 2] >= fr0[1])) { cut[t] = true; count++; }
+                            float p99 = hs[(int)(hs.Count * 0.99)]; for (int t = 0; t < T; t++) if (!cut[t] && !fine[t] && L[t] > 0.2f && H[t] > wide && (F[t] < 0.6f || H[t] > 8 * p99) && (ix[3 * t] >= fr0[1] || ix[3 * t + 1] >= fr0[1] || ix[3 * t + 2] >= fr0[1])) { cut[t] = true; count++; }
                         }
                     }
                     // a large triangle joined to far points covers a very different amount of picture than the sound triangles near it in the list
@@ -501,7 +598,7 @@ namespace R3E
                         var near = new List<float>(256);
                         for (int t = 0; t < T; t++)
                         {
-                            if (cut[t] || L[t] <= 0.2f || L[t] <= 2.5f * sm || D[t] < 0 || F[t] >= 0.6f || !(ix[3 * t] >= fr0[1] || ix[3 * t + 1] >= fr0[1] || ix[3 * t + 2] >= fr0[1])) continue;
+                            if (cut[t] || fine[t] || L[t] <= 0.2f || L[t] <= 2.5f * sm || D[t] < 0 || F[t] >= 0.6f || !(ix[3 * t] >= fr0[1] || ix[3 * t + 1] >= fr0[1] || ix[3 * t + 2] >= fr0[1])) continue;
                             near.Clear(); for (int q = Math.Max(0, t - 300); q < Math.Min(T, t + 300); q++) if (q != t && D[q] > 0 && F[q] >= 0.8f && L[q] <= 2.5f * sm) near.Add(D[q]);      /* small triangles that follow their points: almost all sound */
                             if (near.Count < 20) continue; near.Sort(); float lo = near[near.Count / 10], hi = near[near.Count * 9 / 10];
                             if (D[t] > hi * 2.5f || D[t] < lo / 3) { cut[t] = true; count++; }

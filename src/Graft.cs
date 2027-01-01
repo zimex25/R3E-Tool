@@ -1,4 +1,4 @@
-﻿// Large holes are filled from an equal part that sits somewhere else on the car (left and right wiper, the wheels).
+// Large holes are filled from an equal part that sits somewhere else on the car (left and right wiper, the wheels).
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -37,15 +37,44 @@ namespace R3E
             public Vec Place(Vec v) { return To + Dir(v - From); }
         }
 
+        /// <summary>The upper arm of a wiper: it starts at its joint and carries the blade with its clip at the other end.</summary>
+        sealed class Arm
+        {
+            public int Piece, Wiper; public float Long; public Move Joint, Blade; public Vec Start, Along; public float Far;
+            public void Bend(Vec p, Vec n, out Vec at, out Vec normal) { float w = Math.Max(0, Math.Min(1, (Vec.Dot(p - Start, Along) / Far - 0.08f) / 0.78f)); w = w * w * (3 - 2 * w); at = Times(Joint.Place(p), 1 - w) + Times(Blade.Place(p), w); normal = Unit(Times(Joint.Dir(n), 1 - w) + Times(Blade.Dir(n), w)); }
+        }
+        /// <summary>When both end caps of the blade are known here, but of the arm only its joint: the arm is led from the joint to the blade.</summary>
+        Arm ArmTo(Mesh s, byte* U, int[] piece, Dictionary<int, Move> moves, Dictionary<int, Move> known)
+        {
+            var all = Enumerable.Range(0, piece.Length).GroupBy(i => piece[i]).Select(g => g.ToList()).ToList(); Func<List<int>, int> sure = g => g.Count(i => known.ContainsKey(i)); Func<List<int>, Vec> mid = g => { var c = new Vec(); foreach (int i in g) c += PosOf(U, s, i); return Times(c, 1f / g.Count); };
+            Func<List<int>, float> wide = g => { var c = mid(g); return g.Max(i => (PosOf(U, s, i) - c).Length); };
+            var blade = all.Where(g => g.Count > 60 && sure(g) == 0 && !moves.ContainsKey(piece[g[0]])).OrderByDescending(wide).FirstOrDefault(); if (blade == null) return null; var c0 = mid(blade); float half = wide(blade); if (half < 0.1f) return null;
+            var caps = all.Where(g => g != blade && g.Count > 12 && moves.ContainsKey(piece[g[0]]) && sure(g) * 2 > g.Count && wide(g) < 0.2f * half && Math.Abs((mid(g) - c0).Length - half) < 0.2f * half).ToList(); if (caps.Count != 2) return null; var k1 = moves[piece[caps[0][0]]]; var k2 = moves[piece[caps[1][0]]];
+            var arm = all.Where(g => g != blade && !caps.Contains(g) && g.Count > 100 && sure(g) > 0 && sure(g) * 5 < g.Count && moves.ContainsKey(piece[g[0]]) && wide(g) > 0.5f * half && g.Min(i => (PosOf(U, s, i) - c0).Length) < 0.2f * half).ToList(); if (arm.Count != 1) return null;
+            Vec a = mid(caps[0]), b = mid(caps[1]), a2 = k1.Place(a), b2 = k2.Place(b), start = new Vec(); var on = arm[0].Where(i => known.ContainsKey(i)).ToList(); foreach (int i in on) start += PosOf(U, s, i); start = Times(start, 1f / on.Count);
+            var clip = arm[0].Where(i => (PosOf(U, s, i) - c0).Length < 0.2f * half).ToList(); Vec up = mid(clip) - c0, x = Unit(b - a), x2 = Unit(b2 - a2); up = Unit(up - Times(x, Vec.Dot(up, x))); Vec up2 = Unit(k1.Dir(up)) + Unit(k2.Dir(up)); up2 = Unit(up2 - Times(x2, Vec.Dot(up2, x2)));
+            float turn = k1.Turn; var set = new Move { F = new[] { x2, Vec.Cross(up2, x2), up2 }, G = new[] { x, Vec.Cross(up, x), up }, To = Times(a2 + b2, 0.5f), From = Times(a + b, 0.5f), Turn = 1 }; if (turn < 0) set.F[1] = Times(set.F[1], -1);
+            var way = mid(clip) - start; if (Cover.Log != null) Cover.Log("graft " + Bare(s) + ": arm led to the blade"); return new Arm { Piece = piece[arm[0][0]], Wiper = piece[blade[0]], Long = (b2 - a2).Length / (b - a).Length, Joint = moves[piece[arm[0][0]]], Blade = set, Start = start, Along = Unit(way), Far = way.Length };
+        }
+
         /// <summary>Places the points of the equal part; a piece without a counterpart is fitted between the pieces around it.</summary>
         void PlaceAll(Mesh s, byte* U, int[] piece, Dictionary<int, Move> moves, Dictionary<int, Move> known, Vec[] at, Vec[] normal, bool[] blend)
         {
+            var arm = Bare(s).Contains("wiper") ? ArmTo(s, U, piece, moves, known) : null;
             for (int i = 0; i < at.Length; i++)
             {
-                var p = PosOf(U, s, i); float* f = (float*)(U + (long)i * s.Stride + Math.Max(0, s.NormalAt)); var n = new Vec(f[0], f[1], f[2]); Move mv; if (moves.TryGetValue(piece[i], out mv)) { at[i] = mv.Place(p); normal[i] = mv.Dir(n); continue; }
+                var p = PosOf(U, s, i); float* f = (float*)(U + (long)i * s.Stride + Math.Max(0, s.NormalAt)); var n = new Vec(f[0], f[1], f[2]); Move mv; if (arm != null && arm.Piece == piece[i]) { arm.Bend(p, n, out at[i], out normal[i]); blend[i] = true; continue; } if (arm != null && arm.Wiper == piece[i]) { at[i] = arm.Blade.Place(p) + Times(arm.Blade.F[0], (arm.Long - 1) * Vec.Dot(p - arm.Blade.From, arm.Blade.G[0])); normal[i] = arm.Blade.Dir(n); blend[i] = true; continue; } if (moves.TryGetValue(piece[i], out mv)) { at[i] = mv.Place(p); normal[i] = mv.Dir(n); continue; }
                 var near = new Dictionary<Move, float>(); foreach (var kj in known) { mv = kj.Value; float d = kj.Key < 0 ? p.Length : (PosOf(U, s, kj.Key) - p).Length, o; if (!near.TryGetValue(mv, out o) || d < o) near[mv] = d; }
                 float sum = 0; var a = new Vec(); var b = new Vec(); foreach (var kv in near) { float k = 1 / (kv.Value * kv.Value + 1e-6f); sum += k; a += Times(kv.Key.Place(p), k); b += Times(kv.Key.Dir(n), k); } at[i] = Times(a, 1 / sum); normal[i] = Unit(b); blend[i] = true;
             }
+        }
+
+        /// <summary>Every connected piece: its number, how many triangles it has and how far it reaches from its middle.</summary>
+        List<double[]> Shapes(Mesh s, byte* U, int[] piece)
+        {
+            uint* jx = IndexData(s); var n = new Dictionary<int, int>(); var on = new Dictionary<int, HashSet<int>>(); for (int t = 0; t + 2 < s.IndexCount; t += 3) { int g = piece[jx[t]], c; n.TryGetValue(g, out c); n[g] = c + 1; HashSet<int> l; if (!on.TryGetValue(g, out l)) on[g] = l = new HashSet<int>(); for (int k = 0; k < 3; k++) l.Add((int)jx[t + k]); }
+            var all = new List<double[]>(); foreach (var g in on) { var mid = new Vec(); foreach (int i in g.Value) mid += PosOf(U, s, i); mid = Times(mid, 1f / g.Value.Count); double far = 0; foreach (int i in g.Value) far = Math.Max(far, (PosOf(U, s, i) - mid).Length); all.Add(new[] { g.Key, n[g.Key], far }); }
+            return all;
         }
 
         /// <summary>Number of the connected piece every point belongs to.</summary>
@@ -141,6 +170,10 @@ namespace R3E
             const float tol = 0.0008f; byte* V = VertexData(m), U = VertexData(s); uint* ix = IndexData(m), jx = IndexData(s); var grid = new Grid(); var w = new int[m.VertexCount]; for (int i = 0; i < w.Length; i++) w[i] = grid.Add(PosOf(V, m, i), tol);
             var z = new int[s.VertexCount]; var at2 = new Vec[z.Length]; var normal = new Vec[z.Length]; var blend = new bool[z.Length]; PlaceAll(s, U, piece, moves, known, at2, normal, blend); for (int i = 0; i < z.Length; i++) z[i] = grid.Add(at2[i], tol);
             bool fitted = blend.Contains(true); var own2 = Pieces(m, V); var hurt = new HashSet<int>(); if (fitted) foreach (var g in Enumerable.Range(0, m.VertexCount).GroupBy(i => own2[i])) if (g.Count(i => healed.Contains(i)) > g.Count() * 0.4) hurt.Add(g.Key);      // what is left of such a piece goes
+            if (fitted)
+            {   // a loose piece that is whole here already, only turned another way, is not put in a second time
+                var here = Shapes(m, V, own2); skip = new HashSet<int>(skip); foreach (var q in Shapes(s, U, piece)) { if (moves.ContainsKey((int)q[0])) continue; int k = here.FindIndex(h => h[1] == q[1] && Math.Abs(h[2] - q[2]) < 0.01 * q[2] && !hurt.Contains((int)h[0])); if (k < 0) continue; here.RemoveAt(k); skip.Add((int)q[0]); }
+            }
             Func<int, int, int, string> name = (a, b, c) => { var k = new[] { a, b, c }; Array.Sort(k); return k[0] + "," + k[1] + "," + k[2]; }; int M = m.IndexCount / 3, S = s.IndexCount / 3;
             var theirs = new HashSet<string>(); for (int t = 0; t < S; t++) { int a = z[jx[3 * t]], b = z[jx[3 * t + 1]], c = z[jx[3 * t + 2]]; theirs.Add(name(a, b, c)); }
             // repaired triangles that the equal part does not have are replaced
@@ -150,6 +183,7 @@ namespace R3E
             {
                 int a = z[jx[3 * t]], b = z[jx[3 * t + (mirrored ? 2 : 1)]], c = z[jx[3 * t + (mirrored ? 1 : 2)]]; if (skip.Contains(piece[jx[3 * t]]) || a == b || b == c || a == c || have.Contains(name(a, b, c)) || edges.Contains(Pair(a, b)) || edges.Contains(Pair(b, c)) || edges.Contains(Pair(c, a))) continue; add.Add(t);
             }
+            if (fitted && keep.Count + add.Count > (M + m.LostTriangles) * 1.02 + 2) return false;      // more than the part has: something is there twice
             int lost = m.LostTriangles + removed; if (add.Count < m.LostTriangles * (fitted ? 0.6 : 0.2) || add.Count > lost * 1.4 + 10) return false;
             Func<HashSet<long>, int> open = e => e.Count(q => !e.Contains(q << 32 | (long)((ulong)q >> 32))); int was = open(edges); foreach (int t in add) { int a = z[jx[3 * t]], b = z[jx[3 * t + (mirrored ? 2 : 1)]], c = z[jx[3 * t + (mirrored ? 1 : 2)]]; edges.Add(Pair(a, b)); edges.Add(Pair(b, c)); edges.Add(Pair(c, a)); } int now2 = open(edges); if (!fitted && now2 >= was && !(loose && lost >= 40 && add.Count >= lost * 0.5 && now2 - was <= add.Count / 3)) return false;      /* a large lost piece may meet the rest less exactly */
             var number = new Dictionary<uint, int>(); foreach (int t in add) for (int k = 0; k < 3; k++) if (!number.ContainsKey(jx[3 * t + k])) number[jx[3 * t + k]] = m.VertexCount + number.Count;

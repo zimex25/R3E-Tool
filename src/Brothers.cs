@@ -1,4 +1,4 @@
-﻿// A brother is the same shape stored a second time with other values per point (the wiper of a car and its shadow in the cockpit file).
+// A brother is the same shape stored a second time with other values per point (the wiper of a car and its shadow in the cockpit file).
 // It is often damaged too, but in other places: both together are nearly complete.
 using System;
 using System.Collections.Generic;
@@ -97,7 +97,7 @@ namespace R3E
         /// <summary>Takes everything that is missing here and known in the brother. Values that only this shape has are looked up among its own bytes first.</summary>
         bool Merge(Mesh m, Brother b)
         {
-            int N = m.VertexCount, C = m.IndexCount, T = C / 3, st = m.Stride; if (b.N != N || b.C != C || m.Own == null) return No("size"); var h = m.Harm; byte* V = m.Own.Ptr; uint* ix = (uint*)(V + (long)N * st);
+            int N = m.VertexCount, C = m.IndexCount, T = C / 3, st = m.Stride; if (b.N != N || b.C != C || m.Own == null) return No("size"); var h = m.Harm; byte* V = m.Own.Ptr; uint* ix = (uint*)(V + (long)N * st); sizes = null; float fitMid = m.NormalAt < 0 ? 1 : Usual(m); double fitBefore = m.NormalAt < 0 ? 0 : Total(m, fitMid);
             var gone = new bool[T]; foreach (var r in h.Ranges) for (int t = r[0] / 3; t <= (r[1] - 1) / 3 && t < T; t++) gone[t] = true;
             int seen = 0; var same = new int[3]; var turn = new[] { new[] { 0, 1, 2 }, new[] { 0, 2, 1 }, new[] { 2, 1, 0 } };
             // compared as a set: behind a gap the list can stand a little too early or too late
@@ -125,6 +125,9 @@ namespace R3E
             }
             var want = new Vec[N]; for (int i = 0; i < N; i++) if (move[i] != null) want[i] = Map(move[i], At(b, i));
             var todo = new List<int>(); int good = 0; for (int i = 0; i < N; i++) { if (b.Doubt[i]) { if (h.Points.Contains(i)) continue; continue; } bool near = (want[i] - PosOf(V, m, i)).Length <= tol * 2; if (near && !h.Points.Contains(i)) { good++; continue; } todo.Add(i); }
+            // a point the file still has stays where it is. Only when most points behind the first gap differ do they stand at wrong numbers;
+            // a few that differ mean the other car has another shape there (281 points of the hood of the 911 GT3 R 2022)
+            int differ = todo.Count(i => i >= front && !doubt.Contains(i)), behind = Enumerable.Range(front, N - front).Count(i => !doubt.Contains(i) && !b.Doubt[i]); bool shifted = differ * 2 > behind; int before = todo.Count; todo.RemoveAll(i => !doubt.Contains(i) && (i < front || !shifted)); bool other = todo.Count < before;
             if (good < 12) return No("good " + good);
             // the stored bytes of a point that only stands at a wrong number are still there
             long have = Math.Min((long)N * st, Data.Length - m.VertexOffset - 64); byte* S = P + m.VertexOffset; var found = new Dictionary<int, long>(); long hint = -1;
@@ -146,12 +149,13 @@ namespace R3E
             foreach (int i in Enumerable.Range(0, N)) if (!b.Doubt[i]) h.Maybe.Remove(i);
             h.Copies.RemoveAll(c => Enumerable.Range(c[0], c[1] - c[0]).All(i => !b.Doubt[i]));
             // triangles
-            for (int t = 0; t < T; t++) if (!b.Gone[t]) { bool sane = true; for (int k = 0; k < 3; k++) sane &= b.Ix[3 * t + k] < N; if (!sane) continue; for (int k = 0; k < 3; k++) ix[3 * t + k] = b.Ix[3 * t + turn[way][k]]; gone[t] = false; }
+            for (int t = 0; t < T; t++) if (!b.Gone[t]) { bool sane = true; for (int k = 0; k < 3; k++) sane &= b.Ix[3 * t + k] < N; if (!sane || other && !shifted && !gone[t]) continue; for (int k = 0; k < 3; k++) ix[3 * t + k] = b.Ix[3 * t + turn[way][k]]; gone[t] = false; }
             h.Ranges.Clear(); for (int t = 0; t < T; t++) if (gone[t]) { int e = t; while (e < T && gone[e]) e++; h.Ranges.Add(new[] { 3 * t, 3 * e }); t = e; }
             if (empty.Count > 0) FillValues(m, b, move, empty, h.Points, gone);
             int wildAfter, liveAfter; Wild(m, V, ix, gone, h.Points, moved, out wildAfter, out liveAfter);
             if (Environment.GetEnvironmentVariable("R3E_TRACE") != null) Console.Error.WriteLine("brother " + m.Name + ": stretched before " + wildBefore + "/" + liveBefore + " after " + wildAfter + "/" + liveAfter);
-            if (wildAfter > wildBefore + 5 && wildAfter > 2 * wildBefore)
+            double fitAfter = m.NormalAt < 0 ? 0 : Total(m, fitMid);
+            if (wildAfter > wildBefore + 5 && wildAfter > 2 * wildBefore || fitAfter > fitBefore + 3)
             {
                 fixed (byte* o = keep) NativeBuffer.Copy(o, V, keep.Length); h.Points.Clear(); h.Points.UnionWith(keepPoints); h.Maybe.Clear(); h.Maybe.UnionWith(keepMaybe); h.Copies.Clear(); h.Copies.AddRange(keepCopies); h.Ranges.Clear(); h.Ranges.AddRange(keepRanges);
                 return No("more stretched triangles");

@@ -1,4 +1,4 @@
-﻿// Reader for RaceRoom .kluns / .kluns.public archives (read-only, never writes to the game).
+// Reader for RaceRoom .kluns / .kluns.public archives (read-only, never writes to the game).
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -43,7 +43,7 @@ namespace R3E
         internal void CarLook()
         {   // these shaders have names of their own instead of the usual transparency marks
             string slot = SkinSlot();
-            if (slot == "winext" || slot == "winint" || Effect) Blend = true; else if (Textures.Any(t => t.Param == "color_rgb_transparency_a_map")) AlphaTest = true;
+            if (slot == "winext" || slot == "winint" || Effect || Textures.Any(t => t.Param == "dial_galss_environment_map")) Blend = true; else if (Textures.Any(t => t.Param == "color_rgb_transparency_a_map")) AlphaTest = true;
         }
         static readonly Regex NotColor = new Regex("normal|rough|spec|mask|alpha|reflect|damage|dirt|emissive|noise", RegexOptions.IgnoreCase);
 
@@ -110,8 +110,15 @@ namespace R3E
         internal Archive Home;       // the file it comes from, when it was joined to another one
         internal Damage Harm; internal NativeBuffer Own;      // repaired geometry: vertices, then indices
         internal int[] Units = new int[0], Floats = new int[0];
+        internal HashSet<int> Shaky;     // points that were lost, moved or estimated
+        internal HashSet<int> Rim;       // whole points beside a hole
+        internal HashSet<long> Listed;  // triangles the file itself lists
+        internal bool Exact;            // taken from an undamaged copy
+        internal int[] LostSet;         // points the file lost, as found when it was read
+        internal int Across = -1;       // stored triangles that contradict their points, before anything was guessed
+        internal bool Unsure;          // there is a second sensible way to put the stored pieces together
         internal bool[] Rebuilt;        // points made by the repair: their bone numbers cannot be trusted
-        public int Gaps, Guessed, LostTriangles; public string Note = "";
+        public int Gaps, Guessed, LostTriangles; public string Note = ""; internal int Stored; internal bool Whole;      // Whole: as many triangles as the file lists, all from certain sources      // Stored: triangles the file lists for a damaged part
 
         /// <summary>Texture coordinate with the origin at the top left (the game counts from the bottom).</summary>
         public unsafe void Uv(byte* vertex, out float u, out float v)
@@ -721,7 +728,7 @@ namespace R3E
                 m.Name = ModelName(m);
                 m.FileName = Unique(used, Safe(m.Name));
             }
-            SettleRate(); if (rawOpen) return; HealAll(); if (Environment.GetEnvironmentVariable("NOSTRAIGHT") == null) Straighten(); if (Environment.GetEnvironmentVariable("NOWHEELS") == null) try { WholeWheels(); } catch (Exception) { } if (Environment.GetEnvironmentVariable("NOSTRAPS") == null) try { Straps(); } catch (Exception) { } if (Environment.GetEnvironmentVariable("NOQUADS") == null) try { Quads(); } catch (Exception) { } if (Environment.GetEnvironmentVariable("NORESCUE") == null) try { Rescue(); } catch (Exception) { } PoseDrivers(); SplitLevels(); CloseHoles();
+            SettleRate(); if (rawOpen) return; HealAll(); if (Environment.GetEnvironmentVariable("NOSTRAIGHT") == null) Straighten(); if (Environment.GetEnvironmentVariable("NOWHEELS") == null) try { WholeWheels(); } catch (Exception) { } if (Environment.GetEnvironmentVariable("NOSTRAPS") == null) try { Straps(); } catch (Exception) { } if (Environment.GetEnvironmentVariable("NOQUADS") == null) try { Quads(); } catch (Exception) { } if (Environment.GetEnvironmentVariable("NORESCUE") == null) try { Rescue(); } catch (Exception) { } try { Compare(); } catch (Exception) { } if (oldWay) return; PoseDrivers(); SplitLevels(); try { Seats(); } catch (Exception) { } try { Sweep(); } catch (Exception) { } try { StandIns(false); } catch (Exception) { } try { Glasses(); NetStrap(); } catch (Exception) { } var kept = Before(); if (Environment.GetEnvironmentVariable("NOPATCH") == null) try { Patches(); } catch (Exception) { } if (Environment.GetEnvironmentVariable("NOSPIKE") == null) try { Spikes(); } catch (Exception) { } if (Environment.GetEnvironmentVariable("NOMEND") == null) MendAll(); if (!noKnit) try { Wipers(); } catch (Exception e) { if (Cover.Log != null) Cover.Log("wipers " + e); } Refill(); try { StandIns(true); } catch (Exception) { } if (!noKnit) try { Revive(); } catch (Exception) { } if (plain != null) { plain.Dispose(); plain = null; } CloseHoles(); Smears(kept); Floating(); if (Environment.GetEnvironmentVariable("NONEEDLE") == null) foreach (var m in Meshes) try { Needles(m); Bridge(m); } catch (InvalidOperationException) { } if (!noKnit) try { MisreadEnd(); } catch (Exception) { } boxes.Clear();
             foreach (var mo in Models) foreach (var p in mo.Parts) { var me = mo.Meshes[p.Shape]; if (me == null || me.Uv2At < 0) continue; var mat = FindMaterial(mo.Materials[p.Material]); if (mat != null && mat.Overview != null) { me.UvAt = me.Uv2At; me.UvHalf = false; } }
         }
 

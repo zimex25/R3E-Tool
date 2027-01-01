@@ -1,4 +1,4 @@
-﻿// Rebuilds image data of car files, where long runs of zero bytes are left out.
+// Rebuilds image data of car files, where long runs of zero bytes are left out.
 // The method (a search over the mip chain, each level checked against the smaller one) follows the description
 // that comes with R3E Tool 0.2.8 by GM25; this is an independent C# version.
 using System;
@@ -7,9 +7,9 @@ using System.Collections.Generic;
 
 namespace R3E
 {
-    public unsafe sealed class ZeroFill
+    public unsafe sealed partial class ZeroFill
     {
-        const int MinRun = 33, K = 2048, B = 2 * K + 1;
+        const int MinRun = 33, K = 8192, B = 2 * K + 1;
         const float Inf = 1e30f; public static float Reach = 200;
         /// <summary>Asked often by the thread that rebuilds: true stops the work, because nobody waits for the result any more.</summary>
         [ThreadStatic] static Func<bool> halt;
@@ -103,10 +103,10 @@ namespace R3E
         /// <summary>One walk through the data (backwards over the small levels, or forwards over the largest).</summary>
         sealed class Walk
         {
-            public int Len; public bool Fwd;
+            public int Len; public bool Fwd, Rep;
             public int[] Cen; public ushort[] Lo, Hi; public long[] Skip;       // Skip: bit position every 256 steps
             public List<byte[]> Bits = new List<byte[]>(); public long Used;      // pieces of 1 MB
-            public float[] C = New(), Z = New(); public int lo = K, hi = K; public int T;
+            public float[] C = New(), Z = New(), R = New(); public int lo = K, hi = K; public int T;
             public float[][] LandV; public int[] LandLo, LandHi, LandCen; public bool[] LandSet;
             static float[] New() { var f = new float[B]; for (int i = 0; i < B; i++) f[i] = Inf; return f; }
             public Walk(int len, bool fwd)
@@ -118,10 +118,12 @@ namespace R3E
             public int Get(int t, int j, long off)
             {
                 if (j < Lo[t] || j > Hi[t]) return 0;
-                long b = off + (j - Lo[t]); return Bits[(int)(b >> 22)][b >> 2 & 0xFFFFF] >> (int)((b & 3) * 2) & 3;
+                long b = off + (j - Lo[t]); return Rep ? Bits[(int)(b >> 21)][b >> 1 & 0xFFFFF] >> (int)((b & 1) * 4) & 15 : Bits[(int)(b >> 22)][b >> 2 & 0xFFFFF] >> (int)((b & 3) * 2) & 3;
             }
         }
 
+        /// <summary>Set before Run: some files also leave out repeated blocks and keep only the first one. The search may then go on with the block before.</summary>
+        public bool Repeats; bool[] again; const float RepPrice = 60, RepByte = 0.5f, RepOdd = 40;
         byte[] src; int n; byte[] quad; bool strict; float prune; long budget;
 
         /// <summary>
@@ -131,7 +133,7 @@ namespace R3E
         /// hasty: stop as soon as a level has clearly gone wrong, so that a wider search can start.
         public bool Run(byte[] stored, int headZeros, int tailZeros, int top, float pruneAt, bool hasty = false)
         {
-            src = stored; n = stored.Length; prune = pruneAt; budget = 1600000000L;
+            src = stored; n = stored.Length; prune = pruneAt; budget = Repeats ? 2600000000L : 1600000000L;
             int miss = Total - n; if (miss < 0) return false;
             Out = new byte[Total]; Put = new bool[Total]; Runs = 0; Exact = false; strict = false;
             if (miss == 0) { Buffer.BlockCopy(stored, 0, Out, 0, n); Exact = true; return true; }
@@ -148,9 +150,13 @@ namespace R3E
                     fixed (byte* s = src, q = quad) for (int v = 0; v + BB <= n; v++) Quads(s + v, q + (long)v * 4 * nch);
                 }
             }
+            if (Repeats)
+            {
+                if (unc) return false; again = new bool[Total];
+            }
             int nm = Levels.Count, first = Math.Max(nm == 1 ? 0 : 1, top), revLen = 0;
             for (int m = nm - 1; m >= first; m--) revLen += Levels[m].Size;
-            var rev = new Walk(revLen, false); int at = 0;
+            var rev = new Walk(revLen, false) { Rep = Repeats }; int at = 0;
             for (int m = nm - 1; m >= first; m--) { if (!Step(rev, m, at, miss, tailZeros, at == 0)) return false; at += Levels[m].Size; Preview(rev, m, at); if (hasty && Levels[m].W >= 64 && Levels[m].H >= 32 && m + 2 < nm && Disagreement(m, 1) > 0.15 && Disagreement(m, 1) > 3 * Disagreement(m + 1, 1)) return false; }
             if (top > 0) { int e; bool z; Cost = BestEnd(rev, out e, out z); return Cost < Inf; }
             var mark = new bool[Total];
@@ -159,9 +165,9 @@ namespace R3E
                 float bv = Inf; int bi = -1; bool bz = false, any;
                 for (int i = rev.lo; i <= rev.hi; i++) if (rev.Cen[rev.T] + i - K == miss) { float v = Math.Min(rev.C[i], rev.Z[i]); if (v < bv) { bv = v; bi = i; bz = rev.Z[i] < rev.C[i]; } }
                 any = bi >= 0; if (!any) BestEnd(rev, out bi, out bz);
-                Exact = any; Back(rev, bi, bz, 0, (t, z) => mark[Total - 1 - t] = z); Fill(mark, -1); return true;
+                Exact = any; Back(rev, bi, bz, 0, (t, z, g) => { mark[Total - 1 - t] = z; if (g) again[Total - 1 - t] = true; }); Fill(mark, -1); return true;
             }
-            var fw = new Walk(Levels[0].Size, true);
+            var fw = new Walk(Levels[0].Size, true) { Rep = Repeats };
             if (!Step(fw, 0, 0, miss, headZeros, true)) return false;
             float best = Inf; int b0 = -1, b1 = -1; bool z0 = false, z1 = false;
             for (int i = fw.lo; i <= fw.hi; i++)
@@ -172,7 +178,7 @@ namespace R3E
             }
             Exact = b0 >= 0; Cost = best;
             if (!Exact) { BestEnd(fw, out b0, out z0); BestEnd(rev, out b1, out z1); }
-            Back(fw, b0, z0, 0, (t, z) => mark[t] = z); Back(rev, b1, z1, 0, (t, z) => mark[Total - 1 - t] = z);
+            if (Repeats) Array.Clear(again, 0, Total); Back(fw, b0, z0, 0, (t, z, g) => { mark[t] = z; if (g) again[t] = true; }); Back(rev, b1, z1, 0, (t, z, g) => { mark[Total - 1 - t] = z; if (g) again[Total - 1 - t] = true; });
             Fill(mark, Levels[0].Size);
             return true;
         }
@@ -183,7 +189,26 @@ namespace R3E
             int p = 0, to = split < 0 ? 0 : split;
             for (int o = 0; o < to; o++) if (mark[o]) Out[o] = 0; else { Out[o] = p < n ? src[p] : (byte)0; p++; }
             p = n - 1; for (int o = Total - 1; o >= to; o--) if (mark[o]) Out[o] = 0; else { Out[o] = p >= 0 ? src[p] : (byte)0; p--; }
+            if (Repeats) { Again(0, to, true); Again(to, Total, false); }
             Put = mark; Runs = 0; for (int o = 1; o < Total; o++) if (mark[o] && !mark[o - 1]) Runs++;
+        }
+
+        /// <summary>Writes the repeated patterns; the block in which the stored bytes go on again belongs to the pattern when it stands on its other side too.</summary>
+        void Again(int from, int to, bool fwd)
+        {
+            int step = fwd ? 1 : -1, o = fwd ? from : to - 1;
+            while (o >= from && o < to)
+            {
+                if (!again[o]) { o += step; continue; }
+                while (o >= from && o < to && again[o]) { int p = o - step * BB; Out[o] = p >= from && p < to ? Out[p] : (byte)0; o += step; }
+                int k = o / BB * BB, g = k - step * BB; if (g < from || g + BB > to) continue;
+                for (int q = 0; q < 2; q++)
+                {
+                    int here = k + q * step * BB, good = 0; if (here < from || here + BB > to) break; bool same = true; for (int i = 0; i < BB; i++) if (Out[here + i] != Out[g + i]) { same = false; break; } if (same) continue;
+                    for (int w = 1; w <= 2 && good == 0; w++) { int b = here + w * step * BB; if (b < from || b + BB > to) break; bool eq = true; for (int i = 0; i < BB; i++) if (Out[b + i] != Out[g + i]) { eq = false; break; } if (eq) good = w; }
+                    if (good > 0) for (int i = 0; i < BB; i++) Out[here + i] = Out[g + i];
+                }
+            }
         }
 
         // Blocks that are only partly zero: quads by position in the stored data, number of bytes kept and which end is zero
@@ -216,18 +241,19 @@ namespace R3E
             return bv;
         }
 
-        void Back(Walk w, int bi, bool z, int stop, Action<int, bool> set)
+        void Back(Walk w, int bi, bool z, int stop, Action<int, bool, bool> set)
         {
-            int t = w.T; long d = w.Cen[t] + bi - K;
+            int t = w.T; long d = w.Cen[t] + bi - K; bool rep = false;
             // bit offsets are only kept every 256 steps; walk one such group at a time
             var off = new long[257]; int grp = -1;
             while (t > stop)
             {
                 int g = t >> 8; if (g != grp) { grp = g; long b = w.Skip[g]; for (int q = 0; q < 256 && (g << 8) + q <= w.T; q++) { off[q] = b; b += w.Hi[(g << 8) + q] - w.Lo[(g << 8) + q] + 1; } }
                 int x = w.Get(t, (int)(d - w.Cen[t] + K), off[t & 255]);
-                if (!z) { set(t - 1, false); z = (x & 1) != 0; t--; }
-                else if ((x & 2) != 0) { int len = Math.Min(MinRun, t); for (int q = 1; q <= len; q++) set(t - q, true); t -= len; d -= len; z = false; }
-                else { set(t - 1, true); t--; d--; }
+                if (rep) { set(t - 1, true, true); rep = (x & 8) == 0; t--; d--; }
+                else if (!z) { set(t - 1, false, false); rep = (x & 4) != 0; z = !rep && (x & 1) != 0; t--; }
+                else if ((x & 2) != 0) { int len = Math.Min(MinRun, t); for (int q = 1; q <= len; q++) set(t - q, true, false); t -= len; d -= len; z = false; }
+                else { set(t - 1, true, false); t--; d--; }
             }
         }
 
@@ -235,7 +261,7 @@ namespace R3E
         void Preview(Walk w, int m, int end)
         {
             var l = Levels[m]; int e; bool z; BestEnd(w, out e, out z); long d = w.Cen[w.T] + e - K; int from = end - l.Size;
-            var isZ = new bool[l.Size]; Back(w, e, z, from, (t, q) => { if (t >= from) isZ[t - from] = q; });
+            var isZ = new bool[l.Size]; if (Repeats) Array.Clear(again, l.Off, l.Size); Back(w, e, z, from, (t, q, g) => { if (t >= from) { isZ[t - from] = q; if (g) again[l.Off + l.Size - 1 - (t - from)] = true; } });
             int zeros = 0; foreach (bool q in isZ) if (q) zeros++;
             long dd = d - zeros;
             for (int t = 0; t < l.Size; t++)
@@ -243,6 +269,7 @@ namespace R3E
                 int o = l.Off + l.Size - 1 - t;
                 if (isZ[t]) { Out[o] = 0; dd++; } else { long v = from + t - dd; Out[o] = v < 0 || v >= n ? (byte)0 : src[n - 1 - v]; }
             }
+            if (Repeats) Again(l.Off, l.Off + l.Size, false);
         }
 
         bool Step(Walk w, int mi, int baseT, int cap, int edgeZeros, bool start)
@@ -300,7 +327,7 @@ namespace R3E
                     if (due < 0) { w.LandSet[s] = false; continue; }
                     float add = (float)zsum[Math.Min(due, L)]; for (int j = w.LandLo[s]; j <= w.LandHi[s]; j++) w.LandV[s][j] += add;
                 }
-            float[] C = w.C, Z = w.Z, NC = new float[B], NZ = new float[B]; var tb = new byte[B]; bool[] late = new bool[B], nlate = new bool[B]; int lo = w.lo, hi = w.hi;
+            float[] C = w.C, Z = w.Z, NC = new float[B], NZ = new float[B], R = w.R, NR = new float[B]; bool more = Repeats && P != null; if (Repeats) for (int i = 0; i < B; i++) { NR[i] = Inf; if (!more) R[i] = Inf; } var tb = new byte[B]; bool[] late = new bool[B], nlate = new bool[B]; int lo = w.lo, hi = w.hi;
             const float VPen = 200f; float Lams = unc ? 60f : 25f;
             bool haveQuad = quad != null; byte* tmp = stackalloc byte[16]; int colorAt = Kind == 2 ? 8 : 0; int walkLen = w.Len;
             bool parts = !unc && P != null; float bestNow = 0; if (parts && partQ == null) { partQ = new byte[(PSize * 2 * BB + 1) * 16]; partKey = new long[PSize * 2 * BB + 1]; }
@@ -310,13 +337,13 @@ namespace R3E
                     if ((t & 4095) == 0) Check(); int T = baseT + t, c0 = cen, c1 = c0 + (rise[t] ? 1 : 0), dj = c0 - c1, li = fwd ? t : L - 1 - t, unit = li / BB;
                     bool ev = P != null && (unc || (fwd ? li % BB == 0 : li % BB == BB - 1)); float zs = (ev ? zcost[unit] : 0) + zpb;
                     int flo = Math.Max(0, lo + dj), fhi = Math.Min(B - 1, hi + dj + 1);
-                    for (int j = flo; j <= fhi; j++) { NC[j] = Inf; NZ[j] = Inf; tb[j] = 0; }
+                    for (int j = flo; j <= fhi; j++) { NC[j] = Inf; NZ[j] = Inf; tb[j] = 0; } if (more) for (int j = flo; j <= fhi; j++) NR[j] = Inf;
                     int slotTo = (T + MinRun) % (MinRun + 1); bool canStart = T + MinRun <= walkLen; float[] lv = w.LandV[slotTo]; int ll = B, lh = -1; float runCost = canStart ? (float)(zsum[Math.Min(L, t + MinRun)] - zsum[t]) : 0;
                     float* wq = ev ? W + (long)unit * per : null;
                     int ph = parts ? (fwd ? li % BB : BB - 1 - li % BB) : 0; float* pw = ph != 0 ? W + (long)unit * per : null; float near = bestNow + Reach;
                     for (int i = lo; i <= hi; i++)
                     {
-                        float cc = C[i], zz = Z[i]; if (cc >= Inf && zz >= Inf) { if (canStart) lv[i] = Inf; continue; }
+                        float cc = C[i], zz = Z[i], rr = more ? R[i] : Inf; if (cc >= Inf && zz >= Inf && rr >= Inf) { if (canStart) lv[i] = Inf; continue; }
                         int d = c0 + i - K; long v = (long)T - d; int sv = v < 0 || v >= n ? -1 : fwd ? S[v] : S[n - 1 - v];
                         if (sv >= 0)
                         {
@@ -325,7 +352,8 @@ namespace R3E
                             {   // the block began with the end of the run
                                 fromZ += (fwd ? Part(S, v - ph, 0, ph, pw, per, colorAt) : Part(S, n - 1 - v - (BB - ph - 1), BB - ph, BB, pw, per, colorAt)) - zcost[unit]; if (fwd) fromZ += Hollow(ph);
                             }
-                            float b = cc < fromZ ? cc : fromZ;
+                            float b = cc < fromZ ? cc : fromZ; bool fromR = rr < b; if (fromR) b = rr;
+                            if (fromR && (T & BB - 1) != 0) { b += RepOdd; if (b >= Math.Min(cc, fromZ)) { b = Math.Min(cc, fromZ); fromR = false; } }
                             if (b < Inf && j >= 0 && j < B)
                             {
                                 if (ev)
@@ -344,10 +372,24 @@ namespace R3E
                                         }
                                     }
                                 }
-                                if (b < NC[j]) { NC[j] = b; tb[j] = (byte)(tb[j] & 2 | (fromZ < cc ? 1 : 0)); nlate[j] = !ev && (fromZ < cc || late[i]); }
+                                if (b < NC[j]) { NC[j] = b; tb[j] = (byte)(tb[j] & 10 | (fromR ? 4 : fromZ < cc ? 1 : 0)); nlate[j] = !ev && (fromR || fromZ < cc || late[i]); }
                             }
                         }
-                        if (zz < Inf && d < cap) { int j = i + dj + 1; float val = zz + zs; if (j >= 0 && j < B && val < NZ[j]) { NZ[j] = val; tb[j] &= 1; } }
+                        if (zz < Inf && d < cap) { int j = i + dj + 1; float val = zz + zs; if (j >= 0 && j < B && val < NZ[j]) { NZ[j] = val; tb[j] &= 13; } }
+                        if (more && d < cap)
+                        {   // the pattern of the block before goes on
+                            bool begin = ev && cc + RepPrice < rr && v >= BB && v <= n; float val = begin ? cc + RepPrice : rr; int j = i + dj + 1;
+                            if (val < Inf && j >= 0 && j < B)
+                            {
+                                val += RepByte;
+                                if (ev)
+                                {
+                                    long bs = fwd ? v - BB : n - v; byte* q; if (haveQuad) q = Q + bs * per; else { Quads(S + bs, tmp); q = tmp; }
+                                    float c = 0; for (int k = 0; k < per; k++) { float x = q[k] - wq[k]; c += x < 0 ? -x : x; } val += c / nch; if (black[unit]) val += BB * zpb + 1;
+                                }
+                                if (val < NR[j]) { NR[j] = val; tb[j] = (byte)(tb[j] & 7 | (begin ? 8 : 0)); }
+                            }
+                        }
                         if (canStart)
                         {
                             float lval = Inf;
@@ -379,8 +421,8 @@ namespace R3E
                         for (int i = w.LandLo[slot]; i <= w.LandHi[slot]; i++)
                         {
                             float val = vals[i]; int j = i + sh0; if (val >= Inf || j < 0 || j >= B) continue;
-                            if (j < flo) { for (int q = j; q < flo; q++) { NC[q] = Inf; NZ[q] = Inf; tb[q] = 0; } flo = j; }
-                            if (j > fhi) { for (int q = fhi + 1; q <= j; q++) { NC[q] = Inf; NZ[q] = Inf; tb[q] = 0; } fhi = j; }
+                            if (j < flo) { for (int q = j; q < flo; q++) { NC[q] = Inf; NZ[q] = Inf; NR[q] = Inf; tb[q] = 0; } flo = j; }
+                            if (j > fhi) { for (int q = fhi + 1; q <= j; q++) { NC[q] = Inf; NZ[q] = Inf; NR[q] = Inf; tb[q] = 0; } fhi = j; }
                             if (val < NZ[j]) { NZ[j] = val; tb[j] |= 2; }
                         }
                         w.LandSet[slot] = false;
@@ -391,29 +433,35 @@ namespace R3E
                         int j = T + 1 - c1 + K; float val = Lams + (float)zsum[Math.Min(L, t + 1)];
                         if (j >= 0 && j < B)
                         {
-                            if (j < flo) { for (int q = j; q < flo; q++) { NC[q] = Inf; NZ[q] = Inf; tb[q] = 0; } flo = j; }
-                            if (j > fhi) { for (int q = fhi + 1; q <= j; q++) { NC[q] = Inf; NZ[q] = Inf; tb[q] = 0; } fhi = j; }
+                            if (j < flo) { for (int q = j; q < flo; q++) { NC[q] = Inf; NZ[q] = Inf; NR[q] = Inf; tb[q] = 0; } flo = j; }
+                            if (j > fhi) { for (int q = fhi + 1; q <= j; q++) { NC[q] = Inf; NZ[q] = Inf; NR[q] = Inf; tb[q] = 0; } fhi = j; }
                             if (val < NZ[j]) { NZ[j] = val; tb[j] |= 2; }
                         }
                     }
-                    float bv = Inf; int jb = -1; for (int j = flo; j <= fhi; j++) { float x = NC[j] < NZ[j] ? NC[j] : NZ[j]; if (x < bv) { bv = x; jb = j; } }
+                    float bv = Inf; int jb = -1; for (int j = flo; j <= fhi; j++) { float x = NC[j] < NZ[j] ? NC[j] : NZ[j]; if (more && NR[j] < x) x = NR[j]; if (x < bv) { bv = x; jb = j; } }
                     if (jb < 0) return false; bestNow = bv;
-                    float lim = bv + prune; int nlo = flo, nhi = fhi; while (NC[nlo] > lim && NZ[nlo] > lim) nlo++; while (NC[nhi] > lim && NZ[nhi] > lim) nhi--;
+                    float lim = bv + prune; int nlo = flo, nhi = fhi; while (NC[nlo] > lim && NZ[nlo] > lim && (!more || NR[nlo] > lim)) nlo++; while (NC[nhi] > lim && NZ[nhi] > lim && (!more || NR[nhi] > lim)) nhi--;
                     int sh = jb - K;
-                    if (Math.Abs(sh) > K / 4 || nlo - sh < 0 || nhi - sh >= B)
+                    if (Math.Abs(sh) > 512 || nlo - sh < 0 || nhi - sh >= B)
                     {
                         if (nlo - sh < 0) sh = nlo; if (nhi - sh >= B) sh = nhi - (B - 1);
-                        if (sh != 0) { int cnt = nhi - nlo + 1; Array.Copy(NC, nlo, NC, nlo - sh, cnt); Array.Copy(NZ, nlo, NZ, nlo - sh, cnt); Array.Copy(tb, nlo, tb, nlo - sh, cnt); Array.Copy(nlate, nlo, nlate, nlo - sh, cnt); }
+                        if (sh != 0) { int cnt = nhi - nlo + 1; Array.Copy(NC, nlo, NC, nlo - sh, cnt); Array.Copy(NZ, nlo, NZ, nlo - sh, cnt); if (more) Array.Copy(NR, nlo, NR, nlo - sh, cnt); Array.Copy(tb, nlo, tb, nlo - sh, cnt); Array.Copy(nlate, nlo, nlate, nlo - sh, cnt); }
                         nlo -= sh; nhi -= sh; c1 += sh;
                     }
                     w.Cen[T + 1] = cen = c1; w.Lo[T + 1] = (ushort)nlo; w.Hi[T + 1] = (ushort)nhi;
                     if ((T + 1 & 255) == 0) w.Skip[T + 1 >> 8] = w.Used; else if (T == 0) { w.Skip[0] = 0; w.Lo[0] = 1; w.Hi[0] = 0; }
+                    if (Repeats)
+                    {
+                        long want4 = w.Used + (nhi - nlo + 1) >> 1; if (want4 * 2 > budget) return false; while (want4 + 2 > (long)w.Bits.Count << 20) w.Bits.Add(new byte[1 << 20]);
+                        for (int j = nlo; j <= nhi; j++, w.Used++) if (tb[j] != 0) w.Bits[(int)(w.Used >> 21)][w.Used >> 1 & 0xFFFFF] |= (byte)(tb[j] << (int)((w.Used & 1) * 4));
+                        var s4 = C; C = NC; NC = s4; s4 = Z; Z = NZ; NZ = s4; s4 = R; R = NR; NR = s4; var l4 = late; late = nlate; nlate = l4; lo = nlo; hi = nhi; continue;
+                    }
                     long need = w.Used + (nhi - nlo + 1) >> 2;
                     if (need > budget) return false; while (need + 2 > (long)w.Bits.Count << 20) w.Bits.Add(new byte[1 << 20]);
                     for (int j = nlo; j <= nhi; j++, w.Used++) if (tb[j] != 0) w.Bits[(int)(w.Used >> 22)][w.Used >> 2 & 0xFFFFF] |= (byte)(tb[j] << (int)((w.Used & 3) * 2));
                     var sw = C; C = NC; NC = sw; sw = Z; Z = NZ; NZ = sw; var sl = late; late = nlate; nlate = sl; lo = nlo; hi = nhi;
                 }
-            w.C = C; w.Z = Z; w.lo = lo; w.hi = hi; w.T = baseT + L;
+            w.C = C; w.Z = Z; w.R = R; w.lo = lo; w.hi = hi; w.T = baseT + L;
             return true;
         }
 
@@ -457,7 +505,7 @@ namespace R3E
         /// Near places where zeros were put back a few bytes off, blocks can turn into coloured specks. Those that
         /// clearly disagree with the next smaller level are replaced by that level, enlarged.
         /// </summary>
-        public int Clean(float thr)
+        public int Clean(float thr, bool strict = false)
         {
             if (Kind == 0) return 0;
             int fixedN = 0, reach = unc ? 64 : BB * 3; var near = new int[Total + 1]; for (int i = 0; i < Total; i++) near[i + 1] = near[i] + (Put[i] ? 1 : 0);
@@ -475,7 +523,7 @@ namespace R3E
                         else { int a = M.Off + (y * M.BW + x) * BB; c = Near(near, a, a + BB, reach); }
                         cand[y * cw + x] = c; if (!c) calm.Add(mx);
                     }
-                float lim = thr; if (calm.Count > 64) { calm.Sort(); lim = Math.Max(thr, calm[Math.Min(calm.Count - 1, (int)(calm.Count * 0.99))] * 1.1f); if (lim > 160) lim = 1e9f; }
+                float lim = thr; if (calm.Count > 64) { calm.Sort(); lim = Math.Max(thr, calm[Math.Min(calm.Count - 1, (int)(calm.Count * 0.99))] * 1.1f); if (lim > 160) lim = 1e9f; } if (strict) lim = thr;
                 for (int y = 0; y < chh; y++) for (int x = 0; x < cw; x++)
                     {
                         int at = y * cw + x; if (!cand[at]) continue;
@@ -506,18 +554,22 @@ namespace R3E
         /// </summary>
         public int Mend(float thr)
         {
-            int total = 0, ch = unc ? bpp : 4, nc = unc ? bpp : 3, cell = unc ? 1 : 2, side = cell * 2; float* px = stackalloc float[64]; var usual = new List<double>();
+            int total = 0, ch = unc ? bpp : 4, nc = unc ? bpp : 3, cell = unc ? 1 : 2, side = cell * 2; float* px = stackalloc float[64]; var usual = new List<double>(); byte[] first = null;
             for (int mi = Levels.Count - 2; mi >= 0; mi--)
             {
-                Level M = Levels[mi], P = Levels[mi + 1]; if (M.W < 64 || M.H < 64 || P.W * 2 != M.W || P.H * 2 != M.H) continue; Check();
-                byte[] small = Image(P), big = Image(M); int cw = P.W / cell, rows = P.H / cell, cells = cw * rows, win = Math.Min(64, cells / 4), bad = 0; var dev = new byte[cells]; var wrong = new bool[cells];
+                Level M = Levels[mi], P = Levels[mi + 1]; if (M.W < 64 || M.H < 64 || P.W * 2 != M.W || P.H * 2 != M.H) { first = null; continue; } Check();
+                // a level is judged by the smaller one as it was stored too: what was softened there must not soften everything above it
+                byte[] small = Image(P), big = Image(M), stored = first ?? small; first = (byte[])big.Clone(); int cw = P.W / cell, rows = P.H / cell, cells = cw * rows, win = Math.Min(64, cells / 4), bad = 0; var dev = new byte[cells]; var wrong = new bool[cells];
                 for (int y = 0; y < rows; y++) for (int x = 0; x < cw; x++)
                     {
                         float mx = 0; for (int q = 0; q < cell * cell; q++) mx = Math.Max(mx, Off(big, M.W, small, P.W, x * cell + q % cell, y * cell + q / cell, ch, nc));
+                        if (mx > thr * 0.4f && stored != small) { float m2 = 0; for (int q = 0; q < cell * cell; q++) m2 = Math.Max(m2, Off(big, M.W, stored, P.W, x * cell + q % cell, y * cell + q / cell, ch, nc)); if (m2 < mx) mx = m2; }
                         dev[y * cw + x] = (byte)Math.Min(255, mx); if (mx > thr) bad++;
                     }
                 // pictures with very fine detail disagree everywhere; the smaller levels show how much is normal
                 double normal = usual.Count == 0 ? 0 : usual.Average(); int need = (int)(win * Math.Max(0.4, Math.Min(0.95, normal * 3))), sum = 0;
+                // the way was lost for a large part of this level: there even strips that fit here and there are not to be trusted
+                if (bad > cells / 12 && normal < 0.03) need = Math.Max(4, win / 12);
                 for (int i = 0; i < cells; i++)
                 {
                     if (dev[i] > thr) sum++; if (i >= win && dev[i - win] > thr) sum--;
@@ -614,12 +666,22 @@ namespace R3E
             return true;
         }
         static bool Near(int[] sum, int a, int b, int reach) { return sum[Math.Min(sum.Length - 1, b + reach)] - sum[Math.Max(0, a - reach)] > 0; }
+        /// <summary>A pixel of the enlarged smaller level. Curves instead of straight lines keep edges crisp, the four pixels that come from one
+        /// keep its value as their average, and nothing gets brighter or darker than what is around it.</summary>
         static float Up(byte[] im, Level P, int x, int y, int k, int ch)
         {
-            float fx = (x + 0.5f) / 2 - 0.5f, fy = (y + 0.5f) / 2 - 0.5f; int x0 = (int)Math.Floor(fx), y0 = (int)Math.Floor(fy); float ax = fx - x0, ay = fy - y0;
-            int xa = Math.Max(0, x0), xb = Math.Min(P.W - 1, x0 + 1), ya = Math.Max(0, y0), yb = Math.Min(P.H - 1, y0 + 1);
-            return (1 - ay) * ((1 - ax) * im[(ya * P.W + xa) * ch + k] + ax * im[(ya * P.W + xb) * ch + k]) + ay * ((1 - ax) * im[(yb * P.W + xa) * ch + k] + ax * im[(yb * P.W + xb) * ch + k]);
+            int X = Math.Min(P.W - 1, x / 2), Y = Math.Min(P.H - 1, y / 2); float v = Curve(im, P, x, y, k, ch), mean = (Curve(im, P, 2 * X, 2 * Y, k, ch) + Curve(im, P, 2 * X + 1, 2 * Y, k, ch) + Curve(im, P, 2 * X, 2 * Y + 1, k, ch) + Curve(im, P, 2 * X + 1, 2 * Y + 1, k, ch)) / 4, own = im[(Y * P.W + X) * ch + k], lo = own, hi = own;
+            for (int b = Math.Max(0, Y - 1); b <= Math.Min(P.H - 1, Y + 1); b++) for (int a = Math.Max(0, X - 1); a <= Math.Min(P.W - 1, X + 1); a++) { float q = im[(b * P.W + a) * ch + k]; if (q < lo) lo = q; if (q > hi) hi = q; }
+            return Math.Max(lo, Math.Min(hi, own + Lift * (v - mean)));
         }
+        /// <summary>Makes up for what the averaging took away.</summary>
+        internal static float Lift = 1.5f;
+        static float Curve(byte[] im, Level P, int x, int y, int k, int ch)
+        {
+            float fx = (x + 0.5f) / 2 - 0.5f, fy = (y + 0.5f) / 2 - 0.5f, r = 0; int x0 = (int)Math.Floor(fx), y0 = (int)Math.Floor(fy); float ax = fx - x0, ay = fy - y0;
+            for (int j = -1; j <= 2; j++) { float w = Bow(ay, j); int yy = Math.Max(0, Math.Min(P.H - 1, y0 + j)); for (int i = -1; i <= 2; i++) r += w * Bow(ax, i) * im[(yy * P.W + Math.Max(0, Math.Min(P.W - 1, x0 + i))) * ch + k]; } return r;
+        }
+        static float Bow(float t, int i) { switch (i) { case -1: return ((-0.5f * t + 1) * t - 0.5f) * t; case 0: return (1.5f * t - 2.5f) * t * t + 1; case 1: return ((-1.5f * t + 2) * t + 0.5f) * t; default: return (0.5f * t - 0.5f) * t * t; } }
         static int To565(float* p) { return Math.Min(31, (int)(p[0] * 31 / 255 + 0.5f)) << 11 | Math.Min(63, (int)(p[1] * 63 / 255 + 0.5f)) << 5 | Math.Min(31, (int)(p[2] * 31 / 255 + 0.5f)); }
         void Encode(float* px, byte* o)
         {

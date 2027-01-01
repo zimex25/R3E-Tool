@@ -1,4 +1,4 @@
-﻿// Cars: the painted textures live in separate skin archives, and one model holds all detail levels at once.
+// Cars: the painted textures live in separate skin archives, and one model holds all detail levels at once.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -65,7 +65,7 @@ namespace R3E
             }
             if (Environment.GetEnvironmentVariable("NORIMS") == null) FitWheels();
         }
-        static readonly Regex Detail = new Regex(@"^(.*)_([a-d])(_\d+)?$");
+        static readonly Regex Detail = new Regex(@"^(.*)_([a-d])(?:_noshadow[a-z]*|_wheels)?(_\d+)?$");
 
         /// <summary>
         /// Cars carry every detail level in one model (names ending in _a, _b, _c, _d) together with flames,
